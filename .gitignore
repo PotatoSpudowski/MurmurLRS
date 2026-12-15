@@ -13,5 +13,4 @@ __pycache__/
 .context/
 benchmark/
 CLAUDE.md
-AGENTS.md
 docs/
