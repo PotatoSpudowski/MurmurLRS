@@ -2,18 +2,21 @@
 
 #if defined(TARGET_RX)
 
+#include "OTA.h"
 #include "SerialIO.h"
 #include "common.h"
 #include "config.h"
 #include "crsf_protocol.h"
 #include "device.h"
+#include "devWIFI.h"
+#include "SecondarySerial.h"
 
 #define NO_SERIALIO_INTERVAL 1000
 
+class SecondarySerial;  // only defined on the ESP32, the ESP8285 has no secondary serial port
+
 extern SerialIO *serialIO;
-#if defined(PLATFORM_ESP32)
-extern SerialIO *serial1IO;
-#endif
+extern void reconfigureSerial();
 
 enum teamraceOutputInhibitState_e {
     troiPass = 0,               // Allow all packets through, normal operation
@@ -24,48 +27,127 @@ enum teamraceOutputInhibitState_e {
 
 typedef struct devserial_ctx_s {
   SerialIO **io;
+  SecondarySerial *port;    // nullptr for Serial (UART0)
+  uint8_t protocol;
+  uint32_t outputPins;
   bool frameAvailable;
-  bool frameMissed ;
+  bool frameMissed;
   connectionState_e lastConnectionState;
   uint8_t lastTeamracePosition;
   teamraceOutputInhibitState_e teamraceOutputInhibitState;
 } devserial_ctx_t;
 
-static devserial_ctx_t serial0;
+enum {
+    SERIAL0_CTX,
 #if defined(PLATFORM_ESP32)
-static devserial_ctx_t serial1;
+    SERIAL1_CTX,
+#if defined(HAS_SERIAL3)
+    SERIAL2_CTX,
 #endif
+#endif
+    SERIAL_CTX_COUNT
+};
+
+static devserial_ctx_t serialCtx[SERIAL_CTX_COUNT] = {
+    {.io = &serialIO, .port = nullptr},
+#if defined(PLATFORM_ESP32)
+    {.io = &serial1Port.io, .port = &serial1Port},
+#if defined(HAS_SERIAL3)
+    {.io = &serial2Port.io, .port = &serial2Port},
+#endif
+#endif
+};
 
 void ICACHE_RAM_ATTR crsfRCFrameAvailable()
 {
-    serial0.frameAvailable = true;
-#if defined(PLATFORM_ESP32)
-    serial1.frameAvailable = true;
-#endif
+    for (auto &ctx : serialCtx)
+    {
+        ctx.frameAvailable = true;
+    }
 }
 
 void ICACHE_RAM_ATTR crsfRCFrameMissed()
 {
-    serial0.frameMissed = true;
-#if defined(PLATFORM_ESP32)
-    serial1.frameMissed = true;
-#endif
+    for (auto &ctx : serialCtx)
+    {
+        ctx.frameMissed = true;
+    }
 }
 
-static int start()
+// One bit per output that is set to this mode
+static uint32_t getOutputsInMode(eServoOutputMode mode)
 {
-    serial0.io = &serialIO;
-    serial0.lastConnectionState = disconnected;
-#if defined(PLATFORM_ESP32)
-    serial1.io = &serial1IO;
-    serial1.lastConnectionState = disconnected;
-#endif
+    uint32_t outputs = 0;
+    for (uint8_t ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ch++)
+    {
+        if (config.GetPwmChannel(ch)->getMode() == mode)
+        {
+            outputs |= 1UL << ch;
+        }
+    }
+    return outputs;
+}
 
+static uint8_t getProtocol(const devserial_ctx_t *ctx)
+{
+#if defined(PLATFORM_ESP32)
+    if (ctx->port != nullptr)
+    {
+        return ctx->port->getProtocol();
+    }
+#endif
+    return config.GetSerialProtocol();
+}
+
+static uint32_t getOutputPins(const devserial_ctx_t *ctx)
+{
+#if defined(PLATFORM_ESP32)
+    if (ctx->port != nullptr)
+    {
+        static_assert(PWM_MAX_CHANNELS <= 16, "RX and TX outputs are packed into one uint32_t");
+        return getOutputsInMode(ctx->port->getRxMode()) | (getOutputsInMode(ctx->port->getTxMode()) << 16);
+    }
+#endif
+    return getOutputsInMode(somSerial);
+}
+
+static void reconfigure(const devserial_ctx_t *ctx)
+{
+#if defined(PLATFORM_ESP32)
+    if (ctx->port != nullptr)
+    {
+        ctx->port->reconfigure();
+        return;
+    }
+#endif
+    reconfigureSerial();
+}
+
+static int start(devserial_ctx_t *ctx)
+{
+    ctx->protocol = getProtocol(ctx);
+    ctx->outputPins = getOutputPins(ctx);
+    ctx->lastConnectionState = disconnected;
     return DURATION_IMMEDIATELY;
 }
 
 static int event(devserial_ctx_t *ctx)
 {
+    bool restartTimeout = false;
+
+    // The serial protocol or the outputs used as its pins changed and have been committed to
+    // config, replace the SerialIO. timeout() may have stopped itself if the old SerialIO sends
+    // RC frames itself, so restart it for the new one
+    const uint8_t protocol = getProtocol(ctx);
+    const uint32_t outputPins = getOutputPins(ctx);
+    if (ctx->protocol != protocol || ctx->outputPins != outputPins)
+    {
+        ctx->protocol = protocol;
+        ctx->outputPins = outputPins;
+        reconfigure(ctx);
+        restartTimeout = true;
+    }
+
     if ((*(ctx->io)) != nullptr)
     {
         if (ctx->lastConnectionState != connectionState)
@@ -77,20 +159,16 @@ static int event(devserial_ctx_t *ctx)
 
     ctx->lastConnectionState = connectionState;
 
+    if (connectionState == wifiUpdate)
+    {
+        return DURATION_NEVER;
+    }
+    if (restartTimeout || (wifiModeActive && *(ctx->io) != nullptr && (*(ctx->io))->sendImmediateRC()))
+    {
+        return DURATION_IMMEDIATELY;
+    }
     return DURATION_IGNORE;
 }
-
-static int event0()
-{
-    return event(&serial0);
-}
-
-#if defined(PLATFORM_ESP32)
-static int event1()
-{
-    return event(&serial1);
-}
-#endif
 
 /***
  * @brief: Convert the current TeamraceChannel value to the appropriate config value for comparison
@@ -126,11 +204,6 @@ static uint8_t teamraceChannelToConfigValue()
 */
 static bool confirmFrameAvailable(devserial_ctx_t *ctx)
 {
-    if (!ctx->frameAvailable)
-        return false;
-
-    ctx->frameAvailable = false;
-
     // ModelMatch failure always prevents passing the frame on
     if (!connectionHasModelMatch)
         return false;
@@ -193,6 +266,98 @@ static bool confirmFrameAvailable(devserial_ctx_t *ctx)
     return retVal;
 }
 
+static void copyChannelData(uint32_t *localChannelData)
+{
+    // Copy the current ChannelData to a local buffer as we don't know how many accesses
+    // there will be to each channel slot in the array, and the global buffer may be updated
+    // in-between access to each channel slot.
+    for (unsigned i = 0; i < CRSF_NUM_CHANNELS; i++)
+    {
+        const uint32_t crsfVal = ChannelData[i];
+        localChannelData[i] = (crsfVal == CRSF_CHANNEL_VALUE_UNSET) ? CRSF_CHANNEL_VALUE_EXT_MIN : crsfVal;
+    }
+}
+
+// Consume the frame flags and send the channels. Only call this from the path that
+// sends for this driver (the tock for immediate drivers, the timeout for the others),
+// so the other path cannot clear the flags before the frame is sent.
+// The flags and ChannelData are updated from ISRs, so callers outside an ISR pass
+// lockFlags to snapshot them atomically.
+static int sendRCData(devserial_ctx_t *ctx, uint32_t *localChannelData, bool lockFlags)
+{
+    if (lockFlags)
+    {
+        noInterrupts();
+    }
+    const bool missed = ctx->frameMissed;
+    ctx->frameMissed = false;
+    const bool available = ctx->frameAvailable;
+    ctx->frameAvailable = false;
+    // The flags are only set while ChannelData is complete. If it is incomplete now, it
+    // was reset after they were set (re-sync or switch mode change), so they refer to
+    // channel values that no longer exist.
+    const bool stale = !OtaIsChannelDataComplete(ChannelData);
+    if (lockFlags)
+    {
+        copyChannelData(localChannelData);
+        interrupts();
+    }
+
+    const bool sendChannels = !stale && available && confirmFrameAvailable(ctx);
+    const bool reportMissed = !stale && missed;
+    return (*(ctx->io))->sendRCFrame(sendChannels, reportMissed, localChannelData);
+}
+
+static bool sendsImmediateRC(devserial_ctx_t *ctx)
+{
+    return *(ctx->io) != nullptr && (*(ctx->io))->sendImmediateRC();
+}
+
+// Called from the tock ISR, so must not re-enable interrupts
+void sendImmediateRC()
+{
+    // HardwareSerial takes a FreeRTOS lock. WiFi keeps the UARTs live,
+    // but moves CRSF output out of the radio timer ISR.
+    if (wifiModeActive || connectionState == serialUpdate)
+    {
+        return;
+    }
+
+    bool sendAny = false;
+    for (auto &ctx : serialCtx)
+    {
+        sendAny |= sendsImmediateRC(&ctx);
+    }
+    if (!sendAny)
+    {
+        return;
+    }
+
+    WORD_ALIGNED_ATTR uint32_t localChannelData[CRSF_NUM_CHANNELS];
+    copyChannelData(localChannelData);
+
+    for (auto &ctx : serialCtx)
+    {
+        if (sendsImmediateRC(&ctx))
+        {
+            sendRCData(&ctx, localChannelData, false);
+        }
+    }
+}
+
+void handleSerialIO()
+{
+    // still get telemetry and send link stats if there's no model match
+    for (auto &ctx : serialCtx)
+    {
+        SerialIO *io = *(ctx.io);
+        if (io != nullptr)
+        {
+            io->processSerialInput();
+            io->sendQueuedData(io->getMaxSerialWriteSize());
+        }
+    }
+}
 static int timeout(devserial_ctx_t *ctx)
 {
     if (*(ctx->io) == nullptr)
@@ -200,117 +365,34 @@ static int timeout(devserial_ctx_t *ctx)
         return NO_SERIALIO_INTERVAL;
     }
 
-    // stop callbacks when serial driver wants immediate sends or when doing serial update
-    if ((*(ctx->io))->sendImmediateRC() || connectionState == serialUpdate)
+    // stop callbacks when serial driver wants immediate sends outside WiFi mode or during an update
+    if (((*(ctx->io))->sendImmediateRC() && (!wifiModeActive || connectionState == wifiUpdate)) || connectionState == serialUpdate)
     {
         return DURATION_NEVER;
     }
 
-    /***
-     * TODO: This contains a problem!!
-     * confirmFrameAvailable() is designed to be the thing that determines if RC frames are to be sent out
-     * which includes:
-     *      - No data received to be sent (interpacket delay)
-     *      - Connection does not have model match
-     *      - TeamRace enabled but different position selected
-     * However, the SBUS IO writer doesn't go off new data coming in, it just sends data at a 9ms cadence
-     * and therefore does not respect any of these conditions, relying on the one-off "failsafe" member
-     * modelmatch was addressed in #2211, but resolving the merge conflict here (capnbry) re-breaks it
-     *
-     * Commiting this anyway though to work out a better resolution
-    */
-
-    noInterrupts();
-    bool missed = ctx->frameMissed;
-    ctx->frameMissed = false;
-    interrupts();
-
-    // Verify there is new ChannelData and they should be sent on
-    bool sendChannels = confirmFrameAvailable(ctx);
-
-    // Copy the current ChannelData to a local buffer as we don't know how many accesses
-    // there will be to each channel slot in the array, and the global buffer may be updated
-    // in-between access to each channel slot.
     WORD_ALIGNED_ATTR uint32_t localChannelData[CRSF_NUM_CHANNELS];
-    for (unsigned i = 0; i < CRSF_NUM_CHANNELS; i++)
-    {
-        const uint32_t crsfVal = ChannelData[i];
-        localChannelData[i] = (crsfVal == CRSF_CHANNEL_VALUE_UNSET) ? CRSF_CHANNEL_VALUE_EXT_MIN : crsfVal;
-    }
-    return (*(ctx->io))->sendRCFrame(sendChannels, missed, localChannelData);
+    return sendRCData(ctx, localChannelData, true);
 }
 
-void sendImmediateRC()
-{
-    if (*(serial0.io) != nullptr && (*(serial0.io))->sendImmediateRC() && connectionState != serialUpdate)
-    {
-        const bool missed = serial0.frameMissed;
-        serial0.frameMissed = false;
+template<int N> static int startN() { return start(&serialCtx[N]); }
+template<int N> static int eventN() { return event(&serialCtx[N]); }
+template<int N> static int timeoutN() { return timeout(&serialCtx[N]); }
 
-        // Verify there is new ChannelData and they should be sent on
-        const bool sendChannels = confirmFrameAvailable(&serial0);
+#define SERIAL_DEVICE(N) { \
+    .initialize = nullptr, \
+    .start = startN<N>, \
+    .event = eventN<N>, \
+    .timeout = timeoutN<N>, \
+    .subscribe = EVENT_CONNECTION_CHANGED | EVENT_CONFIG_MODEL_CHANGED | EVENT_CONFIG_SERIAL_CHANGE | EVENT_CONFIG_PWM_CHANGE \
+}
 
-        (*(serial0.io))->sendRCFrame(sendChannels, missed, ChannelData);
-    }
+device_t Serial0_device = SERIAL_DEVICE(SERIAL0_CTX);
 #if defined(PLATFORM_ESP32)
-    if (*(serial1.io) != nullptr && (*(serial1.io))->sendImmediateRC() && connectionState != serialUpdate)
-    {
-        const bool missed = serial1.frameMissed;
-        serial1.frameMissed = false;
-
-        // Verify the new channel data should be sent on
-        const bool sendChannels = confirmFrameAvailable(&serial1);
-
-        (*(serial1.io))->sendRCFrame(sendChannels, missed, ChannelData);
-    }
+device_t Serial1_device = SERIAL_DEVICE(SERIAL1_CTX);
+#if defined(HAS_SERIAL3)
+device_t Serial2_device = SERIAL_DEVICE(SERIAL2_CTX);
 #endif
-}
-
-void handleSerialIO()
-{
-    // still get telemetry and send link stats if there's no model match
-    if (*(serial0.io) != nullptr)
-    {
-        (*(serial0.io))->processSerialInput();
-        (*(serial0.io))->sendQueuedData((*(serial0.io))->getMaxSerialWriteSize());
-    }
-#if defined(PLATFORM_ESP32)
-    if (*(serial1.io) != nullptr)
-    {
-        (*(serial1.io))->processSerialInput();
-        (*(serial1.io))->sendQueuedData((*(serial1.io))->getMaxSerialWriteSize());
-    }
-#endif
-}
-
-static int timeout0()
-{
-  return timeout(&serial0);
-}
-
-#if defined(PLATFORM_ESP32)
-static int timeout1()
-{
-  return timeout(&serial1);
-}
-#endif
-
-device_t Serial0_device = {
-    .initialize = nullptr,
-    .start = start,
-    .event = event0,
-    .timeout = timeout0,
-    .subscribe = EVENT_CONNECTION_CHANGED | EVENT_CONFIG_MODEL_CHANGED
-};
-
-#if defined(PLATFORM_ESP32)
-device_t Serial1_device = {
-    .initialize = nullptr,
-    .start = start,
-    .event = event1,
-    .timeout = timeout1,
-    .subscribe = EVENT_CONNECTION_CHANGED | EVENT_CONFIG_MODEL_CHANGED
-};
 #endif
 
 #endif

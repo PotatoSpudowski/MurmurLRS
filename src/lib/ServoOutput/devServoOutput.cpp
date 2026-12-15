@@ -1,6 +1,7 @@
 #if defined(TARGET_RX)
 
 #include "devServoOutput.h"
+#include "devButton.h"
 #include "OTA.h"
 #include "PWM.h"
 #include "config.h"
@@ -29,7 +30,34 @@ static uint32_t lastUpdate;
 static constexpr uint32_t FAILSAFE_ABS_TIMEOUT_MS = 1000U;
 static constexpr uint32_t DISCONNECTED_UPDATE_MS = 10;
 
+// Input channels (one bit each) the packet mode carried when channel data was last applied.
+// The packet mode itself can not be used while disconnected, because every rate change resets it
+// until the next SYNC packet.
+static uint32_t activeInputChannels;
+static bool activeInputChannelsKnown = false;
+
 typedef void (*servoWrite_fn)(uint8_t ch, uint16_t us);
+
+// Values of the pwm_output_drive hardware option, one per PWM output
+enum eOutputDrive : uint8_t
+{
+    odDirect = 0,
+    odLowSide = 1,  // low-side N-channel MOSFET: flips a signal, but switches a load the right way round
+    odInverted = 2, // inverted in every mode, the pin is high while the output is off
+};
+
+static eOutputDrive outputDrive(uint8_t ch)
+{
+    if (ch < PWM_OUTPUT_DRIVE_COUNT)
+    {
+        const auto drive = PWM_OUTPUT_DRIVE[ch];
+        if (drive == odLowSide || drive == odInverted)
+        {
+            return (eOutputDrive)drive;
+        }
+    }
+    return odDirect;
+}
 
 void ICACHE_RAM_ATTR servoNewChannelsAvailable()
 {
@@ -105,7 +133,14 @@ static void servoWriteDshot(eServoOutputMode chMode, uint8_t ch, uint16_t us)
 static void servoWrite(uint8_t ch, uint16_t us)
 {
     const rx_config_pwm_t *chConfig = config.GetPwmChannel(ch);
-    const eServoOutputMode chMode = (eServoOutputMode)chConfig->val.mode;
+    const eServoOutputMode chMode = chConfig->getMode();
+    if (chMode >= somSerial)
+    {
+        // The output was switched to a serial or I2C pin since the outputs were set up (they are only
+        // set up once). Leave the pin alone: Serial and Serial2 are restarted on it when the change is
+        // committed, the rest takes effect on reboot.
+        return;
+    }
     if (chMode == somDShot || chMode == somDShot3D)
     {
         servoWriteDshot(chMode, ch, us);
@@ -115,7 +150,8 @@ static void servoWrite(uint8_t ch, uint16_t us)
         pwmChannelValues[ch] = us;
         if (chMode == somOnOff)
         {
-            digitalWrite(servoPins[ch], us > 1500);
+            const bool on = us > 1500;
+            digitalWrite(servoPins[ch], outputDrive(ch) == odInverted ? !on : on);
         }
         else if (chMode == som10KHzDuty)
         {
@@ -128,11 +164,66 @@ static void servoWrite(uint8_t ch, uint16_t us)
     }
 }
 
+static uint32_t inputChannelsInCurrentMode()
+{
+    uint32_t channels = 0;
+    for (uint8_t ch = 0; ch < CRSF_NUM_CHANNELS; ++ch)
+    {
+        if (OtaIsChannelInCurrentMode(ch))
+        {
+            channels |= 1U << ch;
+        }
+    }
+    return channels;
+}
+
+/**
+ * @brief Record the input channels the packet mode carries, called whenever channel data is applied.
+ * Outputs on input channels the mode does not carry are stopped: after the mode changed (e.g. CH16
+ * after reconnecting in 8ch instead of 16ch mode), or after the output was remapped to such a channel
+ * while connected. They never get a value again, so they would otherwise hold their last pulse for
+ * good, failsafe included. Outputs that never started stay at their idle level.
+ */
+static void updateActiveInputChannels()
+{
+    activeInputChannels = inputChannelsInCurrentMode();
+    activeInputChannelsKnown = true;
+
+    for (int ch = 0 ; ch < GPIO_PIN_PWM_OUTPUTS_COUNT ; ++ch)
+    {
+        if (!(activeInputChannels & (1U << config.GetPwmChannel(ch)->val.inputChannel)))
+        {
+            servoWrite(ch, 0);
+        }
+    }
+}
+
+/**
+ * @brief Input channels outputs may be driven from
+ * Before any channel data has been applied (e.g. connected without model match), the packet mode
+ * is the best guess
+ */
+static uint32_t activeChannels()
+{
+    return activeInputChannelsKnown ? activeInputChannels : inputChannelsInCurrentMode();
+}
+
 static void servosFailsafe()
 {
+    const uint32_t channels = activeChannels();
+
     for (int ch = 0 ; ch < GPIO_PIN_PWM_OUTPUTS_COUNT ; ++ch)
     {
         const rx_config_pwm_t *chConfig = config.GetPwmChannel(ch);
+        // Leave outputs alone whose input channel the packet mode does not transmit (e.g. CH16 in 8ch
+        // mode). They never get a value, so a failsafe write would start them and they would then
+        // hold that position for good. Ones that were running are already stopped by
+        // updateActiveInputChannels().
+        if (!(channels & (1U << chConfig->val.inputChannel)))
+        {
+            continue;
+        }
+
         if (chConfig->val.failsafeMode == PWMFAILSAFE_SET_POSITION) {
             // Note: Failsafe values do not respect the inverted flag, failsafe values are absolute
             uint16_t us = chConfig->val.failsafe + US_CHANNEL_VALUE_MIN;
@@ -223,6 +314,8 @@ static void servosUpdate(unsigned long now)
     {
         newChannelsAvailable = false;
         lastUpdate = now;
+        // Channel data is only passed on once the packet mode is settled, so it is reliable here
+        updateActiveInputChannels();
         servoCalcAllChannels(&servoWrite);
     }     /* if newChannelsAvailable */
 
@@ -259,7 +352,7 @@ static bool initialize()
         }
 #endif
         // Mark servo pins that are being used for serial (or other purposes) as disconnected
-        auto mode = (eServoOutputMode)config.GetPwmChannel(ch)->val.mode;
+        auto mode = config.GetPwmChannel(ch)->getMode();
         if (mode >= somSerial)
         {
             pin = UNDEF_PIN;
@@ -272,17 +365,21 @@ static bool initialize()
                 auto gpio = (gpio_num_t)pin;
                 auto rmtChannel = (rmt_channel_t)rmtCH;
                 DBGLN("Initializing DShot: gpio: %u, ch: %d, rmtChannel: %u", gpio, ch, rmtChannel);
-                pinMode(pin, OUTPUT);
-                digitalWrite(pin, LOW);
-                dshotInstances[ch] = new DShotRMT(gpio, rmtChannel); // Initialize the DShotRMT instance
+                if (pin != GPIO_PIN_BUTTON) // the button keeps its pin until outputs are allocated on connect
+                {
+                    pinMode(pin, OUTPUT);
+                    digitalWrite(pin, outputDrive(ch) == odInverted ? HIGH : LOW);
+                }
+                dshotInstances[ch] = new DShotRMT(gpio, rmtChannel, outputDrive(ch) != odDirect); // Initialize the DShotRMT instance
                 rmtCH++;
             }
             pin = UNDEF_PIN;
         }
 #endif
         servoPins[ch] = pin;
-        // Initialize all servos to low ASAP
-        if (pin != UNDEF_PIN)
+        // Initialize all servos to off ASAP, except a pin shared with the button, which
+        // stays a button input until outputs are allocated on connect
+        if (pin != UNDEF_PIN && pin != GPIO_PIN_BUTTON)
         {
             if (mode == somOnOff)
             {
@@ -294,7 +391,7 @@ static bool initialize()
             }
 
             pinMode(pin, OUTPUT);
-            digitalWrite(pin, LOW);
+            digitalWrite(pin, outputDrive(ch) == odInverted ? HIGH : LOW);
         }
     }
     return true;
@@ -335,13 +432,35 @@ static int event()
         for (int ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ++ch)
         {
             const rx_config_pwm_t *chConfig = config.GetPwmChannel(ch);
-            const auto frequency = servoOutputModeToFrequency((eServoOutputMode)chConfig->val.mode);
+            // A pin shared with the button was left as a button input until now, take it over
+            const int8_t pin = GPIO_PIN_PWM_OUTPUTS[ch];
+            if (pin != UNDEF_PIN && pin == GPIO_PIN_BUTTON
+#if defined(PLATFORM_ESP32)
+                && (servoPins[ch] != UNDEF_PIN || dshotInstances[ch] != nullptr))
+#else
+                && servoPins[ch] != UNDEF_PIN)
+#endif
+            {
+                buttonReleasePin();
+                pinMode(pin, OUTPUT);
+                digitalWrite(pin, outputDrive(ch) == odInverted ? HIGH : LOW);
+            }
+            const auto frequency = servoOutputModeToFrequency(chConfig->getMode());
             if (frequency && servoPins[ch] != UNDEF_PIN)
             {
-                pwmChannels[ch] = PWM.allocate(servoPins[ch], frequency);
+                auto polarity = PWM_POLARITY_NORMAL;
+                if (outputDrive(ch) == odInverted)
+                {
+                    polarity = PWM_POLARITY_INVERTED;
+                }
+                else if (outputDrive(ch) == odLowSide && chConfig->getMode() != som10KHzDuty)
+                {
+                    polarity = PWM_POLARITY_INVERTED_IDLE_LOW;
+                }
+                pwmChannels[ch] = PWM.allocate(servoPins[ch], frequency, polarity);
             }
 #if defined(PLATFORM_ESP32)
-            else if ((eServoOutputMode)chConfig->val.mode == somDShot || (eServoOutputMode)chConfig->val.mode == somDShot3D)
+            else if (chConfig->getMode() == somDShot || chConfig->getMode() == somDShot3D)
             {
                 dshotInstances[ch]->begin(DSHOT300, false); // Set DShot protocol and bidirectional DShot bool
             }

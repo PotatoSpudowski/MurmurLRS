@@ -457,6 +457,7 @@ uint8_t UID[UID_LEN] {};  // "bind phrase" ID
 elrsLinkStatistics_t linkStats {};
 bool isArmed = false;       // global arming status for other functions
 bool OtaIsFullRes;
+uint8_t OtaNumChannels;
 volatile uint8_t OtaNonce;
 uint16_t OtaCrcInitializer;
 OtaSwitchMode_e OtaSwitchModeCurrent;
@@ -895,6 +896,10 @@ bool ICACHE_RAM_ATTR UnpackChannelData8ch(OTA_Packet_s const * const otaPktPtr, 
     {
         chDstLow = 0;
         chDstHigh = (ota8->rc.isHighAux) ? 8 : 4;
+        if (ota8->rc.isHighAux)
+        {
+            OtaNumChannels = 12;
+        }
         // For 8ch and 12ch mode, Arm status is placed in CH14/AUX10 just like non-fullres
         channelData[13] = BIT_to_CRSF(isArmed);
     }
@@ -914,6 +919,16 @@ void OtaResetChannelDataComplete()
     OtaChannelDataComplete = false;
 }
 
+/**
+ * @brief True if the current packet mode carries this channel (0-based)
+ * Hybrid/Wide and full res 12ch carry CH1-12, full res 8ch CH1-8, full res 16ch CH1-16
+ */
+bool OtaIsChannelInCurrentMode(uint8_t channel)
+{
+    // Every mode except full res 16ch also puts the arm status in CH14 (AUX10)
+    return channel < OtaNumChannels || channel == 13;
+}
+
 bool ICACHE_RAM_ATTR OtaIsChannelDataComplete(uint32_t const *channelData)
 {
 #if defined(DEBUG_RCVR_LINKSTATS)
@@ -922,24 +937,7 @@ bool ICACHE_RAM_ATTR OtaIsChannelDataComplete(uint32_t const *channelData)
     return true;
 #else
     if (!OtaChannelDataComplete) {
-        uint8_t lastRequiredChannel = 11;
-        if (OtaIsFullRes)
-        {
-            switch (OtaSwitchModeCurrent)
-            {
-                case smWideOr8ch:
-                    lastRequiredChannel = 7;
-                    break;
-                case sm12ch:
-                    lastRequiredChannel = 11;
-                    break;
-                case smHybridOr16ch:
-                    lastRequiredChannel = 15;
-                    break;
-            }
-        }
-
-        for (uint8_t ch = 0; ch <= lastRequiredChannel; ++ch)
+        for (uint8_t ch = 0; ch < OtaNumChannels; ++ch)
         {
             if (channelData[ch] == CRSF_CHANNEL_VALUE_UNSET)
             {
@@ -993,7 +991,6 @@ void ICACHE_RAM_ATTR GeneratePacketCrcStd(OTA_Packet_s * const otaPktPtr)
 void OtaUpdateSerializers(OtaSwitchMode_e const switchMode, uint8_t packetSize)
 {
     OtaIsFullRes = (packetSize == OTA8_PACKET_SIZE);
-
     if (OtaIsFullRes)
     {
         OtaValidatePacketCrc = &ValidatePacketCrcFull;
@@ -1009,8 +1006,20 @@ void OtaUpdateSerializers(OtaSwitchMode_e const switchMode, uint8_t packetSize)
         #if defined(TARGET_RX) || defined(UNIT_TEST)
         OtaUnpackChannelData = &UnpackChannelData8ch;
         #endif
-    } // is8ch
 
+        switch (switchMode)
+        {
+        case smWideOr8ch:
+            OtaNumChannels = 8;
+            break;
+        case sm12ch:
+            OtaNumChannels = 12;
+            break;
+        case smHybridOr16ch:
+            OtaNumChannels = 16;
+            break;
+        }
+    } // is8ch
     else
     {
         OtaValidatePacketCrc = &ValidatePacketCrcStd;
@@ -1026,7 +1035,6 @@ void OtaUpdateSerializers(OtaSwitchMode_e const switchMode, uint8_t packetSize)
             OtaUnpackChannelData = &UnpackChannelDataHybridWide;
             #endif
         } // !is8ch and smWideOr8ch
-
         else
         {
             #if defined(TARGET_TX) || defined(UNIT_TEST)
@@ -1036,6 +1044,7 @@ void OtaUpdateSerializers(OtaSwitchMode_e const switchMode, uint8_t packetSize)
             OtaUnpackChannelData = &UnpackChannelDataHybridSwitch8;
             #endif
         } // !is8ch and smHybridOr16ch
+        OtaNumChannels = 12;
     }
 
     OtaSwitchModeCurrent = switchMode;
@@ -1073,12 +1082,14 @@ void OtaUnpackAirportData(OTA_Packet_s const * const otaPktPtr, FIFO<AP_MAX_BUF_
 {
     if (OtaIsFullRes)
     {
-        uint8_t count = otaPktPtr->full.airport.count;
+        // count comes off the air and its 5 bits can exceed the payload size
+        const uint8_t count = std::min((uint8_t)otaPktPtr->full.airport.count, (uint8_t)sizeof(otaPktPtr->full.airport.payload));
         outputBuffer->atomicPushBytes(otaPktPtr->full.airport.payload, count);
     }
     else
     {
-        uint8_t count = otaPktPtr->std.airport.count;
+        // count comes off the air and its 6 bits can exceed the payload size
+        const uint8_t count = std::min((uint8_t)otaPktPtr->std.airport.count, (uint8_t)sizeof(otaPktPtr->std.airport.payload));
         outputBuffer->atomicPushBytes(otaPktPtr->std.airport.payload, count);
     }
 }

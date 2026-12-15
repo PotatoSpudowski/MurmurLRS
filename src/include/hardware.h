@@ -8,6 +8,8 @@ typedef enum {
     HARDWARE_serial_tx,
     HARDWARE_serial1_rx,
     HARDWARE_serial1_tx,
+    HARDWARE_serial2_rx,
+    HARDWARE_serial2_tx,
 
     // Radio
     HARDWARE_radio_busy,
@@ -120,6 +122,7 @@ typedef enum {
     HARDWARE_misc_buzzer,  // stm32 only
     HARDWARE_misc_fan_en,
     HARDWARE_misc_fan_pwm,
+    HARDWARE_misc_fan_pwm_freq,
     HARDWARE_misc_fan_tacho,
     HARDWARE_misc_fan_speeds,
     HARDWARE_misc_fan_speeds_count,
@@ -129,6 +132,10 @@ typedef enum {
     // PWM
     HARDWARE_pwm_outputs,
     HARDWARE_pwm_outputs_count,
+    HARDWARE_pwm_output_drive,
+    HARDWARE_pwm_output_drive_count,
+    HARDWARE_pwm_failsafe,
+    HARDWARE_pwm_failsafe_count,
     HARDWARE_pwm_out_only,
 
     // VBAT

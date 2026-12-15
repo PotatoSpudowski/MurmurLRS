@@ -23,6 +23,8 @@ typedef enum {
     X(HARDWARE_serial_tx, "serial_tx", INT) \
     X(HARDWARE_serial1_rx, "serial1_rx", INT) \
     X(HARDWARE_serial1_tx, "serial1_tx", INT) \
+    X(HARDWARE_serial2_rx, "serial2_rx", INT) \
+    X(HARDWARE_serial2_tx, "serial2_tx", INT) \
     X(HARDWARE_radio_busy, "radio_busy", INT) \
     X(HARDWARE_radio_busy_2, "radio_busy_2", INT) \
     X(HARDWARE_radio_dio0, "radio_dio0", INT) \
@@ -112,6 +114,7 @@ typedef enum {
     X(HARDWARE_misc_buzzer, "misc_buzzer", INT) \
     X(HARDWARE_misc_fan_en, "misc_fan_en", INT) \
     X(HARDWARE_misc_fan_pwm, "misc_fan_pwm", INT) \
+    X(HARDWARE_misc_fan_pwm_freq, "misc_fan_pwm_freq", INT) \
     X(HARDWARE_misc_fan_tacho, "misc_fan_tacho", INT) \
     X(HARDWARE_misc_fan_speeds, "misc_fan_speeds", ARRAY) \
     X(HARDWARE_misc_fan_speeds_count, "misc_fan_speeds", COUNT) \
@@ -119,6 +122,10 @@ typedef enum {
     X(HARDWARE_thermal_lm75a, "thermal_lm75a", BOOL) \
     X(HARDWARE_pwm_outputs, "pwm_outputs", ARRAY) \
     X(HARDWARE_pwm_outputs_count, "pwm_outputs", COUNT) \
+    X(HARDWARE_pwm_output_drive, "pwm_output_drive", ARRAY) \
+    X(HARDWARE_pwm_output_drive_count, "pwm_output_drive", COUNT) \
+    X(HARDWARE_pwm_failsafe, "pwm_failsafe", ARRAY) \
+    X(HARDWARE_pwm_failsafe_count, "pwm_failsafe", COUNT) \
     X(HARDWARE_pwm_out_only, "pwm_out_only", BOOL) \
     X(HARDWARE_vbat, "vbat", INT) \
     X(HARDWARE_vbat_offset, "vbat_offset", INT) \

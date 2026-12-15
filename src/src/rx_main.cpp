@@ -28,6 +28,7 @@
 #include "rx-serial/SerialSmartAudio.h"
 #include "rx-serial/SerialDisplayport.h"
 #include "rx-serial/SerialGPS.h"
+#include "rx-serial/SecondarySerial.h"
 
 #include "devAnalogVbat.h"
 #include "devBaro.h"
@@ -81,6 +82,9 @@ device_affinity_t ui_devices[] = {
   {&Serial0_device, 1},
 #if defined(PLATFORM_ESP32)
   {&Serial1_device, 1},
+#if defined(HAS_SERIAL3)
+  {&Serial2_device, 1},
+#endif
   {&SerialUpdate_device, 1},
 #endif
   {&LED_device, 0},
@@ -120,20 +124,12 @@ uint32_t serialBaud;
 /* SERIAL_PROTOCOL_TX is used by CRSF output */
 #define SERIAL_PROTOCOL_TX Serial
 
-#if defined(PLATFORM_ESP32)
-    #define SERIAL1_PROTOCOL_TX Serial1
-
-    // SBUS driver needs to distinguish stream for SBUS/DJI protocol
-    const Stream *serial_protocol_tx = &(SERIAL_PROTOCOL_TX);
-    const Stream *serial1_protocol_tx = &(SERIAL1_PROTOCOL_TX);
-
-    SerialIO *serial1IO = nullptr;
-#endif
-
 SerialIO *serialIO = nullptr;
+// serialIO when it is a SerialMavlink, else nullptr. The TX can switch the protocol to MAVLink on a
+// receiver with no serial port (serialIO is then a SerialNOOP), so casting serialIO is not safe
+static SerialMavlink *serialMavlink = nullptr;
 
 #define SERIAL_PROTOCOL_RX Serial
-#define SERIAL1_PROTOCOL_RX Serial1
 
 StubbornSender DataDlSender;
 uint8_t DataDlBuffer[CRSF_MAX_PACKET_LEN];
@@ -170,6 +166,8 @@ bool doStartTimer = false;
 ///////////////////////////////////////////////
 
 static bool alreadyTLMresp = false;
+// The serial protocol in use before the TX switched us to MAVLink, restored when it switches back
+static eSerialProtocol protocolBeforeMavlink = PROTOCOL_CRSF;
 
 //////////////////////////////////////////////////////////////
 
@@ -238,8 +236,7 @@ static uint8_t debugRcvrLinkstatsFhssIdx;
 
 bool BindingModeRequest = false;
 
-extern void setWifiUpdateMode();
-void reconfigureSerial();
+extern void setWifiUpdateModeLinkActive();
 
 uint8_t getLq()
 {
@@ -806,29 +803,36 @@ void ICACHE_RAM_ATTR HWtimerCallbackTock()
 {
     PFDloop.intEvent(micros()); // our internal osc just fired
 
-    if (ExpressLRS_currAirRate_Modparams->numOfSends > 1 && !(OtaNonce % ExpressLRS_currAirRate_Modparams->numOfSends))
+    bool const channelDataComplete = OtaIsChannelDataComplete(ChannelData);
+    if (channelDataComplete)
     {
-        if (LQCalcDVDA.currentIsSet())
+        if (ExpressLRS_currAirRate_Modparams->numOfSends > 1 && !(OtaNonce % ExpressLRS_currAirRate_Modparams->numOfSends))
         {
-            crsfRCFrameAvailable();
-            if (teamraceHasModelMatch)
-                servoNewChannelsAvailable();
+            if (connectionHasModelMatch)
+            {
+                if (LQCalcDVDA.currentIsSet())
+                {
+                    crsfRCFrameAvailable();
+                    if (teamraceHasModelMatch)
+                        servoNewChannelsAvailable();
+                }
+                else
+                {
+                    crsfRCFrameMissed();
+                }
+            }
         }
-        else
+        else if (ExpressLRS_currAirRate_Modparams->numOfSends == 1)
         {
-            crsfRCFrameMissed();
+            if (!LQCalc.currentIsSet())
+            {
+                crsfRCFrameMissed();
+            }
         }
-    }
-    else if (ExpressLRS_currAirRate_Modparams->numOfSends == 1)
-    {
-        if (!LQCalc.currentIsSet())
-        {
-            crsfRCFrameMissed();
-        }
-    }
 
-    // For any serial drivers that need to send on a regular cadence (i.e. CRSF to betaflight)
-    sendImmediateRC();
+        // For any serial drivers that need to send on a regular cadence (i.e. CRSF to betaflight)
+        sendImmediateRC();
+    }
 
     OtaNonce++;
 #if defined(MURMUR_ENCRYPT)
@@ -1098,19 +1102,15 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
 
     if (otaSync->otaProtocol == TX_MAVLINK_MODE)
     {
+        if (config.GetSerialProtocol() != PROTOCOL_MAVLINK)
+        {
+            protocolBeforeMavlink = config.GetSerialProtocol();
+        }
         config.SetSerialProtocol(PROTOCOL_MAVLINK);
     }
     else if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
     {
-        config.SetSerialProtocol(PROTOCOL_CRSF);
-    }
-
-    // Check if otaProtocol has been updated.
-    if (config.IsModified())
-    {
-        deferExecutionMillis(100, [](){
-            reconfigureSerial();
-        });
+        config.SetSerialProtocol(protocolBeforeMavlink);
     }
 
     if (isDualRadio())
@@ -1120,7 +1120,12 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
 
     // Will change the packet air rate in loop() if this changes
     ExpressLRS_nextAirRateIndex = proposedRateIdx;
-    updateSwitchModePendingFromOta(otaSync->switchEncMode);
+    const uint8_t switchEncMode = otaSync->switchEncMode | otaSync->switchEncMode12 << 1;
+    // Both bits set is not a valid OtaSwitchMode_e, ignore it
+    if (switchEncMode <= sm12ch)
+    {
+        updateSwitchModePendingFromOta(switchEncMode);
+    }
 
     // Update TLM ratio, should never be TLM_RATIO_STD/DISARMED, the TX calculates the correct value for the RX
     expresslrs_tlm_ratio_e TLMrateIn = (expresslrs_tlm_ratio_e)(otaSync->newTlmRatio + (uint8_t)TLM_RATIO_NO_TLM);
@@ -1320,35 +1325,144 @@ void DataUlReceiveComplete()
         // The MSP packet needs to be ACKed so the TX doesn't
         // keep sending it, so defer the switch to wifi
         deferExecutionMillis(500, []() {
-            setWifiUpdateMode();
+            setWifiUpdateModeLinkActive();
         });
         break;
     case MSP_ELRS_MAVLINK_TLM: // 0xFD
-        // raw mavlink data
-        if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
+        // raw mavlink data, [1] is the byte count
+        if (!firmwareOptions.is_airport && serialMavlink != nullptr && crsfFrameFitsBuffer(DataUlBuffer, sizeof(DataUlBuffer)))
         {
-            ((SerialMavlink *)serialIO)->forwardMessage(DataUlBuffer);
+            serialMavlink->forwardMessage(DataUlBuffer);
         }
         break;
     default:
         //handle received CRSF package
         const auto receivedHeader = (crsf_header_t *) DataUlBuffer;
-        crsfRouter.processMessage(&otaConnector, receivedHeader);
+        // the frame size comes off the air, the frame must at least have a type and crc and fit the buffer
+        if (receivedHeader->frame_size >= 2 && crsfFrameFitsBuffer(DataUlBuffer, sizeof(DataUlBuffer)))
+        {
+            crsfRouter.processMessage(&otaConnector, receivedHeader);
+        }
 
     }
 
     DataUlReceiver.Unlock();
 }
 
+/**
+ * @brief Pins for the primary Serial: the target's own serial pins, or else the UART0 pins among the
+ * outputs that are set to Serial. Either of those can be on its own, so a protocol that only needs
+ * one direction leaves the other pin free as an output.
+ */
+static void getSerialPins(int8_t &rxPin, int8_t &txPin)
+{
+    rxPin = GPIO_PIN_RCSIGNAL_RX;
+    txPin = GPIO_PIN_RCSIGNAL_TX;
+    if (rxPin != UNDEF_PIN || txPin != UNDEF_PIN || !OPT_HAS_SERVO_OUTPUT)
+    {
+        return;
+    }
+
+    for (int ch = 0 ; ch < GPIO_PIN_PWM_OUTPUTS_COUNT ; ch++)
+    {
+        if (config.GetPwmChannel(ch)->getMode() != somSerial)
+        {
+            continue;
+        }
+        if (GPIO_PIN_PWM_OUTPUTS[ch] == U0RXD_GPIO_NUM)
+        {
+            rxPin = U0RXD_GPIO_NUM;
+        }
+        else if (GPIO_PIN_PWM_OUTPUTS[ch] == U0TXD_GPIO_NUM)
+        {
+            txPin = U0TXD_GPIO_NUM;
+        }
+    }
+
+#if defined(DEBUG_LOG) || defined(DEBUG_RCVR_LINKSTATS)
+    // Logging needs the TX pin, and the outputs leave both UART0 pins alone in debug builds
+    if (rxPin != UNDEF_PIN || txPin != UNDEF_PIN)
+    {
+        rxPin = U0RXD_GPIO_NUM;
+        txPin = U0TXD_GPIO_NUM;
+    }
+#endif
+}
+
+/**
+ * @brief True if the primary Serial has the pins the configured protocol needs
+ */
+static bool serialHasRequiredPins(int8_t rxPin, int8_t txPin)
+{
+    if (firmwareOptions.is_airport)
+    {
+        return rxPin != UNDEF_PIN || txPin != UNDEF_PIN;
+    }
+
+    switch (config.GetSerialProtocol())
+    {
+        case PROTOCOL_CRSF:
+        case PROTOCOL_INVERTED_CRSF:
+        case PROTOCOL_MAVLINK:
+            // Bidirectional, but either direction alone is still useful
+            return rxPin != UNDEF_PIN || txPin != UNDEF_PIN;
+        case PROTOCOL_GPS:
+        case PROTOCOL_SCORPION_TLM:
+            // RX is required. GPS also uses TX when there is one, to configure the module.
+            return rxPin != UNDEF_PIN;
+        case PROTOCOL_HOTT_TLM:
+#if defined(PLATFORM_ESP32)
+            // Half-duplex on the TX pin
+            return txPin != UNDEF_PIN;
+#else
+            // No pin switching on the ESP8266, TX and RX are joined externally
+            return rxPin != UNDEF_PIN && txPin != UNDEF_PIN;
+#endif
+        default:
+            // Transmit only (SBUS, SUMD, DisplayPort)
+            return txPin != UNDEF_PIN;
+    }
+}
+
+static void updatePwmSerialDefined()
+{
+    // If serial is not already defined, then see if there is serial pin configured in the PWM configuration.
+    // Checked on every (re)start of Serial, as the outputs can be changed at runtime
+    pwmSerialDefined = false;
+    if (OPT_HAS_SERVO_OUTPUT && GPIO_PIN_RCSIGNAL_RX == UNDEF_PIN && GPIO_PIN_RCSIGNAL_TX == UNDEF_PIN)
+    {
+        for (int i = 0 ; i < GPIO_PIN_PWM_OUTPUTS_COUNT ; i++)
+        {
+            eServoOutputMode pinMode = config.GetPwmChannel(i)->getMode();
+            if (pinMode == somSerial)
+            {
+                pwmSerialDefined = true;
+                break;
+            }
+        }
+    }
+}
+
 static void setupSerial()
 {
+    updatePwmSerialDefined();
+
     bool sbusSerialOutput = false;
 	bool sumdSerialOutput = false;
     bool mavlinkSerialOutput = false;
     bool hottTlmSerial = false;
 
-    if (OPT_CRSF_RCVR_NO_SERIAL)
+    int8_t serialRxPin;
+    int8_t serialTxPin;
+    getSerialPins(serialRxPin, serialTxPin);
+
+    const bool noSerialPins = serialRxPin == UNDEF_PIN && serialTxPin == UNDEF_PIN;
+    if (OPT_CRSF_RCVR_NO_SERIAL || noSerialPins || !serialHasRequiredPins(serialRxPin, serialTxPin))
     {
+        if (!OPT_CRSF_RCVR_NO_SERIAL && !noSerialPins)
+        {
+            DBGLN("Serial protocol %u set without its Serial pin", (unsigned)config.GetSerialProtocol());
+        }
         // For PWM receivers with no serial pins defined, only turn on the Serial port if logging is on
         #if defined(DEBUG_LOG) || defined(DEBUG_RCVR_LINKSTATS)
         #if defined(PLATFORM_ESP32_S3) && !defined(ESP32_S3_USB_JTAG_ENABLED)
@@ -1415,7 +1529,16 @@ static void setupSerial()
         serialConfig = SERIAL_8N2;
     }
 
-    SerialMode mode = (sbusSerialOutput || sumdSerialOutput)  ? SERIAL_TX_ONLY : SERIAL_FULL;
+    // Only claim the pins that are in use, the other one can be an output
+    SerialMode mode = SERIAL_FULL;
+    if (sbusSerialOutput || sumdSerialOutput || serialRxPin == UNDEF_PIN)
+    {
+        mode = SERIAL_TX_ONLY;
+    }
+    else if (serialTxPin == UNDEF_PIN)
+    {
+        mode = SERIAL_RX_ONLY;
+    }
     Serial.begin(serialBaud, serialConfig, mode, -1, invert);
 #elif defined(PLATFORM_ESP32)
     uint32_t serialConfig = SERIAL_8N1;
@@ -1438,7 +1561,9 @@ static void setupSerial()
     #endif
     // ARDUINO_CORE_INVERT_FIX PT2 end
 
-    Serial.begin(serialBaud, serialConfig, GPIO_PIN_RCSIGNAL_RX, GPIO_PIN_RCSIGNAL_TX, invert);
+    // Only one pin may be set, then only that one is claimed (the core only falls back to its default
+    // pins when both are undefined, which getSerialPins() and the check above rule out)
+    Serial.begin(serialBaud, serialConfig, serialRxPin, serialTxPin, invert);
 #endif
 
     if (firmwareOptions.is_airport)
@@ -1447,7 +1572,7 @@ static void setupSerial()
     }
     else if (sbusSerialOutput)
     {
-        serialIO = new SerialSBUS(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
+        serialIO = new SerialSBUS(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX, config.GetSerialProtocol() == PROTOCOL_DJI_RS_PRO);
     }
     else if (sumdSerialOutput)
     {
@@ -1455,7 +1580,8 @@ static void setupSerial()
     }
     else if (mavlinkSerialOutput)
     {
-        serialIO = new SerialMavlink(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
+        serialMavlink = new SerialMavlink(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
+        serialIO = serialMavlink;
     }
     else if (config.GetSerialProtocol() == PROTOCOL_MSP_DISPLAYPORT)
     {
@@ -1463,13 +1589,14 @@ static void setupSerial()
     }
     else if (config.GetSerialProtocol() == PROTOCOL_GPS)
     {
-        // Serial(0) is always assigned in a way that it uses two pins, only Serial1 is allowed to not have both RX/TX
-        const int8_t gpsTxPin = (GPIO_PIN_RCSIGNAL_TX == UNDEF_PIN) ? U0TXD_GPIO_NUM : GPIO_PIN_RCSIGNAL_TX;
-        serialIO = new SerialGPS(SERIAL_PROTOCOL_RX, gpsTxPin);
+        // Without a TX pin the GPS can be read but not configured
+        serialIO = new SerialGPS(SERIAL_PROTOCOL_RX, serialTxPin);
     }
     else if (hottTlmSerial)
     {
-        serialIO = new SerialHoTT_TLM(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
+        // Half-duplex on the UART0 TX pin (ESP32)
+        const int8_t hottPin = (GPIO_PIN_RCSIGNAL_TX == UNDEF_PIN) ? U0TXD_GPIO_NUM : GPIO_PIN_RCSIGNAL_TX;
+        serialIO = new SerialHoTT_TLM(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX, hottPin, 0);
     }
     else if (config.GetSerialProtocol() == PROTOCOL_SCORPION_TLM)
     {
@@ -1492,117 +1619,13 @@ static void setupSerial()
 #endif
 }
 
-#if defined(PLATFORM_ESP32)
-static void serial1Shutdown()
-{
-    if(serial1IO != nullptr)
-    {
-        Serial1.end();
-        delete serial1IO;
-        serial1IO = nullptr;
-    }
-}
-
-static void setupSerial1()
-{
-    //
-    // init secondary serial and protocol
-    //
-    int8_t serial1RXpin = GPIO_PIN_SERIAL1_RX;
-
-    if (serial1RXpin == UNDEF_PIN)
-    {
-        for (uint8_t ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ch++)
-        {
-            if (config.GetPwmChannel(ch)->val.mode == somSerial1RX)
-                serial1RXpin = GPIO_PIN_PWM_OUTPUTS[ch];
-        }
-    }
-
-    int8_t serial1TXpin = GPIO_PIN_SERIAL1_TX;
-
-    if (serial1TXpin == UNDEF_PIN)
-    {
-        for (uint8_t ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ch++)
-        {
-            if (config.GetPwmChannel(ch)->val.mode == somSerial1TX)
-                serial1TXpin = GPIO_PIN_PWM_OUTPUTS[ch];
-        }
-    }
-
-    switch(config.GetSerial1Protocol())
-    {
-        case PROTOCOL_SERIAL1_OFF:
-            break;
-        case PROTOCOL_SERIAL1_CRSF:
-            Serial1.begin(firmwareOptions.uart_baud, SERIAL_8N1, serial1RXpin, serial1TXpin, false);
-            serial1IO = new SerialCRSF(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX);
-            break;
-        case PROTOCOL_SERIAL1_INVERTED_CRSF:
-            Serial1.begin(firmwareOptions.uart_baud, SERIAL_8N1, serial1RXpin, serial1TXpin, true);
-            serial1IO = new SerialCRSF(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX);
-            break;
-        case PROTOCOL_SERIAL1_SBUS:
-        case PROTOCOL_SERIAL1_DJI_RS_PRO:
-            Serial1.begin(100000, SERIAL_8E2, UNDEF_PIN, serial1TXpin, true);
-            serial1IO = new SerialSBUS(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX);
-            break;
-        case PROTOCOL_SERIAL1_INVERTED_SBUS:
-            Serial1.begin(100000, SERIAL_8E2, UNDEF_PIN, serial1TXpin, false);
-            serial1IO = new SerialSBUS(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX);
-            break;
-        case PROTOCOL_SERIAL1_SUMD:
-            Serial1.begin(115200, SERIAL_8N1, UNDEF_PIN, serial1TXpin, false);
-            serial1IO = new SerialSUMD(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX);
-            break;
-        case PROTOCOL_SERIAL1_HOTT_TLM:
-            Serial1.begin(19200, SERIAL_8N2, serial1RXpin, serial1TXpin, false);
-            serial1IO = new SerialHoTT_TLM(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX, serial1TXpin);
-            break;
-        case PROTOCOL_SERIAL1_TRAMP:
-            Serial1.begin(9600, SERIAL_8N1, UNDEF_PIN, serial1TXpin, false);
-            serial1IO = new SerialTramp(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX, serial1TXpin);
-            break;
-        case PROTOCOL_SERIAL1_SMARTAUDIO:
-            Serial1.begin(4800, SERIAL_8N2, UNDEF_PIN, serial1TXpin, false);
-            serial1IO = new SerialSmartAudio(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX, serial1TXpin);
-            break;
-        case PROTOCOL_SERIAL1_MSP_DISPLAYPORT:
-            Serial1.begin(115200, SERIAL_8N1, UNDEF_PIN, serial1TXpin, false);
-            serial1IO = new SerialDisplayport(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX);
-            break;
-        case PROTOCOL_SERIAL1_GPS:
-            // Without an RX pin there is nothing to listen to, and without a TX pin (or with it
-            // shared with RX) the GPS can be read but not configured
-            if (serial1RXpin != UNDEF_PIN)
-            {
-                Serial1.begin(115200, SERIAL_8N1, serial1RXpin, serial1TXpin, false);
-                serial1IO = new SerialGPS(SERIAL1_PROTOCOL_TX, serial1TXpin == serial1RXpin ? UNDEF_PIN : serial1TXpin);
-            }
-            break;
-        case PROTOCOL_SERIAL1_SCORPION_TLM:
-            Serial1.begin(38400, SERIAL_8N1, serial1RXpin, serial1TXpin, false);
-            serial1IO = new SerialScorpion_TLM(SERIAL1_PROTOCOL_TX, SERIAL1_PROTOCOL_RX);
-            break;
-    }
-}
-
-void reconfigureSerial1()
-{
-    serial1Shutdown();
-    setupSerial1();
-}
-#else
-    void setupSerial1() {};
-    void reconfigureSerial1() {};
-#endif
-
 static void serialShutdown()
 {
     BackpackOrLogStrm = new NullStream();
     if(serialIO != nullptr)
     {
         Serial.end();
+        serialMavlink = nullptr;
         delete serialIO;
         serialIO = nullptr;
     }
@@ -2129,23 +2152,15 @@ void setup()
         // Init EEPROM and load config, checking powerup count
         setupConfigAndPocCheck();
         setupTarget();
-        // If serial is not already defined, then see if there is serial pin configured in the PWM configuration
-        if (OPT_HAS_SERVO_OUTPUT && GPIO_PIN_RCSIGNAL_RX == UNDEF_PIN && GPIO_PIN_RCSIGNAL_TX == UNDEF_PIN)
-        {
-            for (int i = 0 ; i < GPIO_PIN_PWM_OUTPUTS_COUNT ; i++)
-            {
-                eServoOutputMode pinMode = (eServoOutputMode)config.GetPwmChannel(i)->val.mode;
-                if (pinMode == somSerial)
-                {
-                    pwmSerialDefined = true;
-                    break;
-                }
-            }
-        }
         crsfRouter.addEndpoint(&crsfReceiver);
         crsfRouter.addConnector(&otaConnector);
         setupSerial();
-        setupSerial1();
+#if defined(PLATFORM_ESP32)
+        serial1Port.setup();
+#if defined(HAS_SERIAL3)
+        serial2Port.setup();
+#endif
+#endif
 
         devicesRegister(ui_devices, ARRAY_SIZE(ui_devices));
         devicesInit();
@@ -2262,7 +2277,8 @@ void loop()
         DataDlSender.SetDataToTransmit(DataDlBuffer, nextPlayloadSize);
     }
 
-    if (config.GetSerialProtocol() == PROTOCOL_MAVLINK && !DataDlSender.IsActive() && ((SerialMavlink *)serialIO)->GetNextPayload(&nextPlayloadSize, DataDlBuffer))
+    // AirPort owns serialIO even when saved or OTA serial protocol is MAVLink.
+    if (!firmwareOptions.is_airport && serialMavlink != nullptr && !DataDlSender.IsActive() && serialMavlink->GetNextPayload(&nextPlayloadSize, DataDlBuffer))
     {
         DataDlSender.SetDataToTransmit(DataDlBuffer, nextPlayloadSize);
     }
@@ -2291,13 +2307,11 @@ void loop()
 }
 #endif
 
-struct bootloader {
-    uint32_t key;
-    uint32_t reset_type;
-};
-
 void reset_into_bootloader(void)
 {
+    // Safety first, only go to bootloader mode if not connected.
+    if (connectionState == connected) return;
+
 #if defined(PLATFORM_ESP8266) && defined(MURMUR_ENCRYPT)
     // Radio/timer callbacks must not enter flash during the ROM handoff.
     hwTimer::stop();

@@ -3,6 +3,8 @@
 #define GPIO_PIN_RCSIGNAL_TX hardware_pin(HARDWARE_serial_tx)
 #define GPIO_PIN_SERIAL1_RX hardware_pin(HARDWARE_serial1_rx)
 #define GPIO_PIN_SERIAL1_TX hardware_pin(HARDWARE_serial1_tx)
+#define GPIO_PIN_SERIAL2_RX hardware_pin(HARDWARE_serial2_rx)
+#define GPIO_PIN_SERIAL2_TX hardware_pin(HARDWARE_serial2_tx)
 
 // Radio
 #define GPIO_PIN_BUSY hardware_pin(HARDWARE_radio_busy)
@@ -76,6 +78,10 @@
 // PWM
 #define GPIO_PIN_PWM_OUTPUTS hardware_i16_array(HARDWARE_pwm_outputs)
 #define GPIO_PIN_PWM_OUTPUTS_COUNT hardware_int(HARDWARE_pwm_outputs_count)
+#define PWM_OUTPUT_DRIVE hardware_i16_array(HARDWARE_pwm_output_drive)
+#define PWM_OUTPUT_DRIVE_COUNT hardware_int(HARDWARE_pwm_output_drive_count)
+#define PWM_FAILSAFE_DEFAULTS hardware_i16_array(HARDWARE_pwm_failsafe)
+#define PWM_FAILSAFE_DEFAULTS_COUNT hardware_int(HARDWARE_pwm_failsafe_count)
 #define OPT_HAS_SERVO_OUTPUT (GPIO_PIN_PWM_OUTPUTS_COUNT > 0)
 #define OPT_PWM_OUT_ONLY hardware_flag(HARDWARE_pwm_out_only)
 
@@ -97,6 +103,7 @@
 #define OPT_HAS_THERMAL_LM75A false
 #define GPIO_PIN_FAN_EN hardware_pin(HARDWARE_misc_fan_en)
 #define GPIO_PIN_FAN_PWM hardware_pin(HARDWARE_misc_fan_pwm)
+#define FAN_PWM_FREQ hardware_int(HARDWARE_misc_fan_pwm_freq)
 #define GPIO_PIN_FAN_TACHO hardware_pin(HARDWARE_misc_fan_tacho)
 #define GPIO_PIN_FAN_SPEEDS hardware_u16_array(HARDWARE_misc_fan_speeds)
 #define GPIO_PIN_FAN_SPEEDS_COUNT hardware_int(HARDWARE_misc_fan_speeds_count)

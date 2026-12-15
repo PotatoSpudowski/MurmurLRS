@@ -34,18 +34,18 @@ static void setupWire()
         auto pin = GPIO_PIN_PWM_OUTPUTS[ch];
         auto pwm = config.GetPwmChannel(ch);
         // if the PWM pin is nominated as SDA or SCL, and it's not configured for I2C then undef the pins
-        if ((pin == GPIO_PIN_SCL && pwm->val.mode != somSCL) || (pin == GPIO_PIN_SDA && pwm->val.mode != somSDA))
+        if ((pin == GPIO_PIN_SCL && pwm->getMode() != somSCL) || (pin == GPIO_PIN_SDA && pwm->getMode() != somSDA))
         {
             gpio_scl = UNDEF_PIN;
             gpio_sda = UNDEF_PIN;
             break;
         }
         // If I2C pins are not defined in the hardware, then look for configured I2C
-        if (GPIO_PIN_SCL == UNDEF_PIN && pwm->val.mode == somSCL)
+        if (GPIO_PIN_SCL == UNDEF_PIN && pwm->getMode() == somSCL)
         {
             gpio_scl = pin;
         }
-        if (GPIO_PIN_SCL == UNDEF_PIN && pwm->val.mode == somSDA)
+        if (GPIO_PIN_SCL == UNDEF_PIN && pwm->getMode() == somSDA)
         {
             gpio_sda = pin;
         }
@@ -116,3 +116,19 @@ void checkRebootTime(unsigned long now)
         ESP.restart();
     }
 }
+#if defined(PLATFORM_ESP32) && !defined(DEBUG_LOG)
+#include <esp_log.h>
+#include "esp32-hal-uart.h"
+
+// Keep the serial port quiet unless this is a debug build. The UART0 TX pin can be a
+// serial protocol or PWM output, so log messages from the framework go to whatever is
+// connected there. This runs before the other constructors and before the ESP-IDF
+// components (e.g. the core dump check) start, so only the ROM boot banner gets through.
+__attribute__((constructor(101))) static void silenceFrameworkLogging()
+{
+    // ets_printf/esp_rom_printf: Arduino log_x() and early ESP-IDF messages
+    uartSetDebug(nullptr);
+    // ESP_LOGx from ESP-IDF components
+    esp_log_level_set("*", ESP_LOG_NONE);
+}
+#endif

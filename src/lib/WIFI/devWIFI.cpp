@@ -64,6 +64,7 @@ extern void setButtonColors(uint8_t b1, uint8_t b2);
 static char station_ssid[33];
 static char station_password[65];
 
+volatile bool wifiModeActive = false;
 static bool wifiStarted = false;
 bool webserverPreventAutoStart = false;
 
@@ -103,16 +104,65 @@ static uint32_t totalSize;
 
 static const char VERSION[] = {LATEST_VERSION, 0};
 
+// Stop the radio and enter the wifiUpdate state, which also starts WiFi. Anything
+// that uses the radio from a web handler must call this first, as on an RX the link
+// may still be running. On a TX the radio is always stopped before WiFi starts.
+void stopRadioForWifi()
+{
+#if defined(TARGET_RX)
+  if (connectionState < FAILURE_STATES && connectionState != wifiUpdate) {
+    hwTimer::stop();
+#if defined(PLATFORM_ESP32)
+    disableVTxSpi();
+#endif
+    POWERMGNT::setPower(MinPower);
+    setConnectionState(wifiUpdate);
+    DBGLN("Stopping Radio");
+    Radio.End();
+  }
+#endif
+}
+
+// Save config changes made from the web UI
+static void commitConfig()
+{
+#if defined(TARGET_RX)
+  // While the radio is running the main loop saves config changes itself
+  // (dropping the connection first), so leave the commit to it rather than
+  // committing the same change from the web task, possibly on another core.
+  if (connectionState < NO_CONFIG_SAVE_STATES)
+  {
+    return;
+  }
+#endif
+  config.Commit();
+}
+
 void setWifiUpdateMode()
 {
 #if defined(MURMUR_ENCRYPT)
   if (!murmur_wifi_password[0]) return;
 #endif
-  // No need to ExitBindingMode(), the radio will be stopped stopped when start the Wifi service.
-  // Need to change this before the mode change event so the LED is updated
   InBindingMode = false;
+#if defined(TARGET_RX)
+  // The radio is stopped so the RX cannot connect and fly with WiFi on
+  stopRadioForWifi();
+#else
   setConnectionState(wifiUpdate);
+#endif
 }
+
+#if defined(TARGET_RX)
+// Called when WiFi is requested by the TX over the link (from the Lua) or by holding
+// the button. The radio keeps running so the link can be checked and the RX
+// configured over WiFi.
+void setWifiUpdateModeLinkActive()
+{
+  InBindingMode = false;
+  wifiModeActive = true;
+  devicesTriggerEvent(EVENT_CONNECTION_CHANGED);
+}
+#endif
 
 /** Is this an IP? */
 static boolean isIp(const String& str)
@@ -173,14 +223,7 @@ static void WebUpdateHandleRoot(AsyncWebServerRequest *request)
 #if !defined(MURMUR_ENCRYPT)
   force_update = request->hasArg("force");
 #endif
-  if (connectionState == hardwareUndefined)
-  {
-    request->redirect("/index.html#hardware");
-  }
-  else
-  {
-    request->redirect("/index.html");
-  }
+  request->redirect("/index.html");
 }
 
 static void putFile(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
@@ -223,6 +266,8 @@ static void HandleReboot(AsyncWebServerRequest *request)
 
 static void HandleReset(AsyncWebServerRequest *request)
 {
+  // Resetting reboots anyway, so stop the radio to keep the main loop from also saving config
+  stopRadioForWifi();
   if (request->hasArg("hardware")) {
     LittleFS.remove("/hardware.json");
   }
@@ -431,6 +476,28 @@ static void GetConfiguration(AsyncWebServerRequest *request)
   auto *response = new AsyncJsonResponse();
   const auto json = response->getRoot();
 
+  if (!exportMode && connectionState >= FAILURE_STATES)
+  {
+    json["config"]["uid"].to<JsonArray>();
+    const auto settings = json["settings"].to<JsonObject>();
+    settings["product_name"] = product_name;
+    settings["lua_name"] = device_name;
+    settings["target"] = &target_name[4];
+    settings["version"] = VERSION;
+    settings["git-commit"] = commit;
+    settings["radio_failed"] = connectionState == radioFailed;
+    settings["hardware_undefined"] = connectionState == hardwareUndefined;
+#if defined(TARGET_TX)
+    settings["module-type"] = "TX";
+#endif
+#if defined(TARGET_RX)
+    settings["module-type"] = "RX";
+#endif
+    response->setLength();
+    request->send(response);
+    return;
+  }
+
   if (!exportMode)
   {
     JsonDocument options;
@@ -514,6 +581,13 @@ static void GetConfiguration(AsyncWebServerRequest *request)
       cfg["serial1-protocol"] = config.GetSerial1Protocol();
     }
     #endif
+    #if defined(HAS_SERIAL3)
+    // The web UI shows Serial3 only when this is present: its pages are shared with targets without UART2
+    if ((GPIO_PIN_SERIAL2_RX != UNDEF_PIN && GPIO_PIN_SERIAL2_TX != UNDEF_PIN) || GPIO_PIN_PWM_OUTPUTS_COUNT > 0)
+    {
+      cfg["serial2-protocol"] = config.GetSerial2Protocol();
+    }
+    #endif
     cfg["sbus-failsafe"] = config.GetFailsafeMode();
     cfg["modelid"] = config.GetModelId();
     cfg["force-tlm"] = config.GetForceTlmOff();
@@ -523,7 +597,7 @@ static void GetConfiguration(AsyncWebServerRequest *request)
       const auto channel = cfg["pwm"][ch].to<JsonObject>();
       channel["config"] = config.GetPwmChannel(ch)->raw;
       channel["pin"] = GPIO_PIN_PWM_OUTPUTS[ch];
-      uint8_t features = 0;
+      uint16_t features = 0;
       auto pin = GPIO_PIN_PWM_OUTPUTS[ch];
       if (!OPT_PWM_OUT_ONLY)
       {
@@ -540,7 +614,16 @@ static void GetConfiguration(AsyncWebServerRequest *request)
         if (pin == GPIO_PIN_SERIAL1_RX) features |= 32;  // SERIAL1 RX supported (only on this pin)
         else if (pin == GPIO_PIN_SERIAL1_TX) features |= 64;  // SERIAL1 TX supported (only on this pin)
         else if ((GPIO_PIN_SERIAL1_RX == UNDEF_PIN || GPIO_PIN_SERIAL1_TX == UNDEF_PIN) &&
-                 (!(features & 1) && !(features & 2))) features |= 96; // Both Serial1 RX/TX supported (on any pin if not already featured for Serial 1)
+                 !isPrimarySerialPin(pin)) features |= 96; // Both Serial1 RX/TX supported (on any pin the primary Serial doesn't always use)
+      }
+      #endif
+      #if defined(HAS_SERIAL3)
+      if (!OPT_PWM_OUT_ONLY)
+      {
+        if (pin == GPIO_PIN_SERIAL2_RX) features |= 128;  // SERIAL2 (Serial3) RX supported (only on this pin)
+        else if (pin == GPIO_PIN_SERIAL2_TX) features |= 256;  // SERIAL2 (Serial3) TX supported (only on this pin)
+        else if ((GPIO_PIN_SERIAL2_RX == UNDEF_PIN || GPIO_PIN_SERIAL2_TX == UNDEF_PIN) &&
+                 !isPrimarySerialPin(pin)) features |= 384; // Both Serial2 (Serial3) RX/TX supported (on any pin the primary Serial doesn't always use)
       }
       #endif
       channel["features"] = features;
@@ -553,6 +636,9 @@ static void GetConfiguration(AsyncWebServerRequest *request)
     #if defined(PLATFORM_ESP32)
         || config.GetSerial1Protocol() == PROTOCOL_SERIAL1_GPS
     #endif
+    #if defined(HAS_SERIAL3)
+        || config.GetSerial2Protocol() == PROTOCOL_SERIAL1_GPS
+    #endif
         ;
     #endif
     settings["product_name"] = product_name;
@@ -563,6 +649,7 @@ static void GetConfiguration(AsyncWebServerRequest *request)
 #if defined(MURMUR_ENCRYPT)
     settings["management-protected"] = true;
 #endif
+    settings["radio_failed"] = connectionState == radioFailed;
     settings["wifi_dbm"] = wifi_GetClientRssi();
     settings["custom_hardware"] = hardware_flag(HARDWARE_customised);
     settings["target"] = &target_name[4];
@@ -575,6 +662,8 @@ static void GetConfiguration(AsyncWebServerRequest *request)
     settings["module-type"] = "RX";
     settings["voltage_source_count"] = getDefinedVoltageSourceCount();
 #endif
+    if (connectionState != radioFailed)
+    {
 #if defined(RADIO_SX127X)
     settings["radio-type"] = "SX127X";
     settings["has_low_band"] = true;
@@ -598,6 +687,7 @@ static void GetConfiguration(AsyncWebServerRequest *request)
     settings["reg_domain_low"] = FHSSconfig->domain;
     settings["reg_domain_high"] = FHSSconfigDualBand->domain;
 #endif
+    }
   }
 
   response->setLength();
@@ -609,7 +699,8 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
 {
   if (json["button-actions"].is<JsonVariant>()) {
     const JsonArray &array = json["button-actions"].as<JsonArray>();
-    for (size_t button=0 ; button<array.size() ; button++)
+    // only two buttons are stored in the config
+    for (size_t button=0 ; button<array.size() && button<2 ; button++)
     {
       tx_button_color_t action;
       for (int pos=0 ; pos<button_GetActionCnt() ; pos++)
@@ -622,7 +713,7 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
       config.SetButtonActions(button, &action);
     }
   }
-  config.Commit();
+  commitConfig();
   request->send(200, "text/plain", "Import/update complete");
 }
 
@@ -660,7 +751,11 @@ static void ImportConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
   {
     for(JsonPair kv : json["model"].as<JsonObject>())
     {
-      const uint8_t model = atoi(kv.key().c_str());
+      const int model = atoi(kv.key().c_str());
+      if (model < 0 || model >= CONFIG_TX_MODEL_CNT)
+      {
+        continue; // otherwise the settings would be applied to the current model
+      }
       const auto modelJson = kv.value().as<JsonObject>();
 
       config.SetModelId(model);
@@ -679,7 +774,7 @@ static void ImportConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
         if (modelJson["power"]["boost-channel"].is<JsonVariant>()) config.SetBoostChannel(modelJson["power"]["boost-channel"]);
       }
       // have to commit after each model is updated
-      config.Commit();
+      commitConfig();
     }
   }
 
@@ -711,7 +806,7 @@ static void JsonUidToConfig(JsonVariant &json)
   if (memcmp(newUid, config.GetUID(), UID_LEN) != 0)
   {
     config.SetUID(newUid);
-    config.Commit();
+    commitConfig();
     // Also copy it to the global UID in case the page is reloaded
     memcpy(UID, newUid, UID_LEN);
   }
@@ -724,6 +819,10 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
 #if defined(PLATFORM_ESP32)
   uint8_t protocol1 = json["serial1-protocol"] | 0;
   config.SetSerial1Protocol((eSerial1Protocol)protocol1);
+#endif
+#if defined(HAS_SERIAL3)
+  uint8_t protocol2 = json["serial2-protocol"] | 0;
+  config.SetSerial2Protocol((eSerial1Protocol)protocol2);
 #endif
 
   uint8_t failsafe = json["sbus-failsafe"] | 0;
@@ -744,17 +843,16 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
   {
     rx_config_pwm_t pwmChannel;
     pwmChannel.raw = pwm[channel];
-    if (OPT_PWM_OUT_ONLY &&
-        (pwmChannel.val.mode == somSerial || pwmChannel.val.mode == somSCL || pwmChannel.val.mode == somSDA ||
-         pwmChannel.val.mode == somSerial1RX || pwmChannel.val.mode == somSerial1TX))
+    // Serial and I2C modes (and the unsupported somPwm)
+    if (OPT_PWM_OUT_ONLY && pwmChannel.getMode() >= somSerial)
     {
-      pwmChannel.val.mode = som50Hz;
+      pwmChannel.setMode(som50Hz);
     }
     //DBGLN("PWMch(%u)=%u", channel, val);
     config.SetPwmChannelRaw(channel, pwmChannel.raw);
   }
 
-  config.Commit();
+  commitConfig();
   request->send(200, "text/plain", "Configuration updated");
 }
 #endif
@@ -824,12 +922,12 @@ static void WebUpdateSetHome(AsyncWebServerRequest *request)
   String onInterval = request->arg("wifi-on-interval");
 
   DBGLN("Setting network %s", ssid.c_str());
-  strcpy(station_ssid, ssid.c_str());
-  strcpy(station_password, password.c_str());
+  strlcpy(station_ssid, ssid.c_str(), sizeof(station_ssid));
+  strlcpy(station_password, password.c_str(), sizeof(station_password));
   if (request->hasArg("save")) {
     strlcpy(firmwareOptions.home_wifi_ssid, ssid.c_str(), sizeof(firmwareOptions.home_wifi_ssid));
     strlcpy(firmwareOptions.home_wifi_password, password.c_str(), sizeof(firmwareOptions.home_wifi_password));
-    firmwareOptions.wifi_auto_on_interval = (onInterval.isEmpty() ? -1 : onInterval.toInt()) * 1000;
+    firmwareOptions.wifi_auto_on_interval = (onInterval.isEmpty() || onInterval.toInt() < 0) ? -1 : onInterval.toInt() * 1000;
     saveOptions();
   }
   WebUpdateConnect(request);
@@ -841,7 +939,7 @@ static void WebUpdateForget(AsyncWebServerRequest *request)
   String onInterval = request->arg("wifi-on-interval");
   firmwareOptions.home_wifi_ssid[0] = 0;
   firmwareOptions.home_wifi_password[0] = 0;
-  firmwareOptions.wifi_auto_on_interval = (onInterval.isEmpty() ? -1 : onInterval.toInt()) * 1000;
+  firmwareOptions.wifi_auto_on_interval = (onInterval.isEmpty() || onInterval.toInt() < 0) ? -1 : onInterval.toInt() * 1000;
   saveOptions();
   station_ssid[0] = 0;
   station_password[0] = 0;
@@ -923,6 +1021,7 @@ static void WebUploadDataHandler(AsyncWebServerRequest *request, const String& f
     #if defined(TARGET_TX) && defined(PLATFORM_ESP32)
       WifiJoystick::StopJoystickService();
     #endif
+    stopRadioForWifi();
 
     size_t filesize = request->header("X-FileSize").toInt();
     DBGLN("Update: '%s' size %u", filename.c_str(), filesize);
@@ -1010,30 +1109,21 @@ static void WebUdpControl(AsyncWebServerRequest *request)
 static size_t firmwareOffset = 0;
 static size_t getFirmwareChunk(uint8_t *data, size_t len, size_t pos)
 {
-  uint8_t *dst;
-  uint8_t alignedBuffer[7];
-  if ((uintptr_t)data % 4 != 0)
+  // flashRead needs a 4 byte aligned flash address, destination and length
+  const size_t addr = firmwareOffset + pos;
+  if ((uintptr_t)data % 4 == 0 && addr % 4 == 0 && len >= 4)
   {
-    // If data is not aligned, read aligned byes using the local buffer and hope the next call will be aligned
-    dst = (uint8_t *)((uint32_t)alignedBuffer / 4 * 4);
-    len = 4;
-  }
-  else
-  {
-    // Otherwise just make sure len is a multiple of 4 and smaller than a sector
-    dst = data;
-    len = constrain((len / 4) * 4, 4, SPI_FLASH_SEC_SIZE);
+    len = std::min((len / 4) * 4, (size_t)SPI_FLASH_SEC_SIZE);
+    ESP.flashRead(addr, (uint32_t *)data, len);
+    return len;
   }
 
-  ESP.flashRead(firmwareOffset + pos, (uint32_t *)dst, len);
-
-  // If using local stack buffer, move the 4 bytes into the passed buffer
-  // data is known to not be aligned so it is moved byte-by-byte instead of as uint32_t*
-  if ((void *)dst != (void *)data)
-  {
-    for (unsigned b=len; b>0; --b)
-      *data++ = *dst++;
-  }
+  // Otherwise read the aligned word containing addr and copy as many of its bytes as fit into data
+  uint32_t word;
+  ESP.flashRead(addr & ~(size_t)3, &word, sizeof(word));
+  const size_t offset = addr % 4;
+  len = std::min(len, sizeof(word) - offset);
+  memcpy(data, (uint8_t *)&word + offset, len);
   return len;
 }
 
@@ -1069,6 +1159,7 @@ static void HandleContinuousWave(AsyncWebServerRequest *request) {
     response->addHeader("Connection", "close");
     request->send(response);
 
+    stopRadioForWifi();
     Radio.TXdoneCallback = [](){};
 #if defined(RADIO_SX127X)
     Radio.Begin();
@@ -1113,7 +1204,12 @@ static bool initialize()
   WiFi.forceSleepBegin();
   #endif
   registerButtonFunction(ACTION_START_WIFI, [](){
+#if defined(TARGET_RX)
+    // Holding the button is a deliberate request, like the Lua, so keep the radio running
+    setWifiUpdateModeLinkActive();
+#else
     setWifiUpdateMode();
+#endif
   });
   return true;
 }
@@ -1127,20 +1223,15 @@ static void startWiFi(unsigned long now)
     return;
   }
 
+#if defined(TARGET_TX)
   if (connectionState < FAILURE_STATES) {
     hwTimer::stop();
-#if defined(TARGET_RX) && defined(PLATFORM_ESP32)
-    disableVTxSpi();
-#endif
-
-    // Set transmit power to minimum
     POWERMGNT::setPower(MinPower);
-
     setWifiUpdateMode();
-
     DBGLN("Stopping Radio");
     Radio.End();
   }
+#endif
 
   DBGLN("Begin Webupdater");
 
@@ -1372,6 +1463,15 @@ static void HandleWebUpdate()
   unsigned long now = millis();
   wl_status_t status = WiFi.status();
 
+#if defined(TARGET_RX)
+  // Cleanup disconnected WebSocket clients to prevent memory leaks
+  if (wifi2tcp.getWSserver() != nullptr)
+  {
+    wifi2tcp.getWSserver()->cleanupClients();
+    wifi2tcp.flushWS();
+  }
+#endif
+
   if (status != laststatus && wifiMode == WIFI_STA) {
     DBGLN("WiFi status %d", status);
     switch(status) {
@@ -1483,7 +1583,7 @@ static int event()
 #if defined(MURMUR_ENCRYPT)
   if (!murmur_wifi_password[0]) return DURATION_NEVER;
 #endif
-  if (connectionState == wifiUpdate || connectionState > FAILURE_STATES)
+  if (connectionState == wifiUpdate || connectionState > FAILURE_STATES || wifiModeActive)
   {
     if (!wifiStarted) {
       startWiFi(millis());
@@ -1514,18 +1614,9 @@ static int timeout()
   if (wifiStarted)
   {
     HandleWebUpdate();
-#if defined(PLATFORM_ESP8266)
-    // When in STA mode, a small delay reduces power use from 90mA to 30mA when idle
-    // In AP mode, it doesn't seem to make a measurable difference, but does not hurt
-    // Only done on 8266 as the ESP32 runs a throttled task
-    if (!Update.isRunning())
-      delay(1);
-    return DURATION_IMMEDIATELY;
-#else
     // All the web traffic is async apart from changing modes and MSP2WIFI
-    // No need to run balls-to-the-wall; the wifi runs on this core too (0)
+    // No need to run balls-to-the-wall
     return 2;
-#endif
   }
 
   #if defined(TARGET_TX)

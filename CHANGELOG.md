@@ -4,6 +4,8 @@ All notable changes to MurmurLRS are documented here.
 
 ## Unreleased
 
+- Sync ExpressLRS master through `593b24aa`, including serial port updates, PWM fixes, and Wi-Fi changes. Encrypted BR915 hopping now skips the same excluded channels as upstream. Rebuild all 12 web headers with MurmurLRS management controls.
+
 - Sync ExpressLRS master through `36c1bf26`: radio-band binding fixes, CRSF/PWM bounds checks, telemetry updates, ESP8285 memory reductions, and single-band FHSS memory savings. Preserve encrypted Wi-Fi restrictions for the relocated TCP/WebSocket bridge and classic ESP32 UART separation. Regenerate web assets with MurmurLRS management controls.
 
 - Distinguish authentication rejects from extra packets ignored after a time slot already has valid data in optional receiver diagnostics.

@@ -27,7 +27,7 @@ MurmurLRS is an open-source radio-link security project that adds Ascon-128 pack
 
 ## Upstream compatibility
 
-The current branch is based on **ExpressLRS 4.1.0 plus subsequent upstream development**, not ExpressLRS 3.x or an unmodified 4.1.0 release. The latest upstream sync incorporates [`36c1bf26`](https://github.com/ExpressLRS/ExpressLRS/commit/36c1bf26).
+The current branch is based on **ExpressLRS 4.1.0 plus subsequent upstream development**, not ExpressLRS 3.x or an unmodified 4.1.0 release. The latest upstream sync incorporates [`593b24aa`](https://github.com/ExpressLRS/ExpressLRS/commit/593b24aa).
 
 Use the same MurmurLRS revision, binding phrase, and compatible RF settings on both endpoints. Stock ExpressLRS cannot exchange encrypted RC/data packets with MurmurLRS. Use the Lua script shipped in this repository.
 
@@ -183,7 +183,7 @@ Application-packet validation tries at most two counter candidates per call, pri
 No. Stock ExpressLRS cannot exchange encrypted RC or data packets with MurmurLRS. Both ends must run the same MurmurLRS revision, binding phrase, and compatible RF settings. You must also use the Lua script in this repository.
 
 **Which ExpressLRS version is MurmurLRS based on?**
-ExpressLRS 4.1.0 plus later upstream changes, not 3.x. The latest upstream sync includes [`36c1bf26`](https://github.com/ExpressLRS/ExpressLRS/commit/36c1bf26).
+ExpressLRS 4.1.0 plus later upstream changes, not 3.x. The latest upstream sync includes [`593b24aa`](https://github.com/ExpressLRS/ExpressLRS/commit/593b24aa).
 
 **Does MurmurLRS work with my ExpressLRS hardware?**
 It supports the same hardware families. That means ESP32, ESP32-S3, ESP32-C3, and ESP8285 boards with SX127x, SX1280, LR1121, or LR2021 radios. A successful build does not mean the hardware is qualified. Test it on your board.
