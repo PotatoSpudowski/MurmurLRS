@@ -42,7 +42,7 @@ Use the same MurmurLRS revision, binding phrase, and compatible RF settings on b
 ### Implemented
 
 - **Packet encryption and authentication.** RC/data packets pass through Ascon-128; handshake messages use HMAC-SHA-256. A 14-bit tag for standard packets or 16-bit tag for full-resolution packets replaces the CRC. These short tags provide limited forgery resistance, not full-strength authentication.
-- **Cryptographic FHSS (FHSSv2).** ASCON-XOF generates a keyed hop sequence, with rejection sampling and Fisher–Yates shuffling. Its secrecy depends on the encryption key's secrecy.
+- **Cryptographic FHSS (FHSSv2).** ASCON-XOF generates a keyed hop sequence, with rejection sampling and Fisher-Yates shuffling. Its secrecy depends on the encryption key's secrecy.
 - **Replay window.** A 64-packet sliding window checks reconstructed counters and survives connection/rate resets within a session. New sessions install fresh directional keys after an authenticated challenge exchange.
 - **Epoch acquisition.** The RX searches candidate epochs and requires consecutive authentication matches before locking. Acquisition and reboot recovery remain important hardware test cases.
 - **Link diagnostics.** Optional receiver counters expose authentication outcomes, session installations, epoch lock, and packet-validation timing without exporting keys or channel payloads. See the [session protocol and diagnostics](src/lib/MurmurSession/README.md).
