@@ -5,7 +5,7 @@
 ## Canonical links
 
 - Repository: https://github.com/PotatoSpudowski/MurmurLRS
-- Releases: https://github.com/PotatoSpudowski/MurmurLRS/releases (latest: v0.9.0)
+- Releases: https://github.com/PotatoSpudowski/MurmurLRS/releases (latest: v0.10.0)
 - Session protocol and diagnostics: https://github.com/PotatoSpudowski/MurmurLRS/blob/master/src/lib/MurmurSession/README.md
 - Upstream project: https://github.com/ExpressLRS/ExpressLRS
 - Community launch post: https://www.reddit.com/r/fpv/comments/1sl5hf1/

@@ -4,11 +4,17 @@ All notable changes to MurmurLRS are documented here.
 
 ## Unreleased
 
-- Sync ExpressLRS master through `593b24aa`, including serial port updates, PWM fixes, and Wi-Fi changes. Encrypted BR915 hopping now skips the same excluded channels as upstream. Rebuild all 12 web headers with MurmurLRS management controls.
+## v0.10.0 (2026-12-15)
 
-- Sync ExpressLRS master through `36c1bf26`: radio-band binding fixes, CRSF/PWM bounds checks, telemetry updates, ESP8285 memory reductions, and single-band FHSS memory savings. Preserve encrypted Wi-Fi restrictions for the relocated TCP/WebSocket bridge and classic ESP32 UART separation. Regenerate web assets with MurmurLRS management controls.
+This release brings in [ExpressLRS master through 593b24aa](https://github.com/ExpressLRS/ExpressLRS/commit/593b24aa), including the earlier sync through `36c1bf26`.
 
-- Distinguish authentication rejects from extra packets ignored after a time slot already has valid data in optional receiver diagnostics.
+- **Receiver outputs.** ESP32 and ESP32-S3 receivers gain Serial3. Serial ports restart when their pins change. Receivers suppress incomplete channel frames after resynchronization and stop PWM outputs mapped to channels the active mode does not carry.
+- **Regional support.** Encrypted BR915 hopping uses all 29 permitted channels per block and skips the 13 excluded channels.
+- **Telemetry and binding.** Fix multi-cell voltage reporting in MAVLink, barometer altitude overflow and binding issues at 50 Hz.
+- **Input validation.** Tighten length and bounds checks for OTA, MSP, CRSF, GPS and Wi-Fi inputs. Add sanitizer coverage to the upstream native test suite.
+- **MurmurLRS.** Rebuild all 12 web interfaces with protected management controls. Keep the TCP/WebSocket bridge disabled in encrypted builds. Optional receiver diagnostics now distinguish authentication failures from extra packets ignored in a slot that already received valid data.
+
+**Upgrading.** Build both endpoints from this revision with the same private binding phrase and compatible RF settings. Use the bundled Lua script. Stock ExpressLRS cannot exchange encrypted traffic with MurmurLRS. See the [protocol limits](https://github.com/PotatoSpudowski/MurmurLRS/blob/v0.10.0/README.md#security-limits).
 
 ## v0.9.0 (2026-10-02)
 

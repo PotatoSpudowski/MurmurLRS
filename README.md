@@ -22,7 +22,7 @@ MurmurLRS is an open-source radio-link security project that adds Ascon-128 pack
 - **Compatibility:** based on **ExpressLRS 4.1.0 plus later upstream changes** (not 3.x). It is **not over-the-air compatible with stock ExpressLRS**. Flash both TX and RX with the same MurmurLRS revision and use the bundled Lua script.
 - **Hardware:** same radio families as ExpressLRS. ESP32, ESP32-S3, ESP32-C3, ESP8285, SX127x, SX1280, LR1121, and LR2021.
 - **Install:** point the ELRS Configurator **Local** tab at `src/`, set a strong random binding phrase, then flash TX and RX. You can also build a matching pair with `tools/build_pair.py`.
-- **Status:** [v0.9.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.9.0) source release, in active development. Protocol limits are listed under [Security limits](#security-limits).
+- **Status:** [v0.10.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.10.0) source release, in active development. Protocol limits are listed under [Security limits](#security-limits).
 - **Source:** https://github.com/PotatoSpudowski/MurmurLRS. Machine-readable summary in [llms.txt](llms.txt).
 
 ## Upstream compatibility
@@ -92,7 +92,7 @@ python3 tools/build_pair.py \
 
 Supply `MURMUR_BINDING_PHRASE` through your local environment; optionally supply the separate `MURMUR_WIFI_PASSWORD`. Choose a domain permitted in your region and verify the profiles against your actual boards. The command builds in a temporary checkout, ignores local bench/diagnostic options, and never uploads or flashes anything. The private output contains TX/RX binaries, hardware layouts, the matching Lua script, build logs, and a manifest with the source revision and SHA-256 checksums. The manifest is written only after both builds succeed; a failed run may leave partial output for troubleshooting. Existing output directories are never overwritten.
 
-[MurmurLRS v0.9.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.9.0) is a source release; see the [changelog](CHANGELOG.md) for changes and compatibility requirements. CI checks use public fixture credentials and verify compilation; they are not privately provisioned device builds. See [release policy](RELEASING.md) for the distinction between commits, builds, and releases.
+[MurmurLRS v0.10.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.10.0) is a source release; see the [changelog](CHANGELOG.md) for changes and compatibility requirements. CI checks use public fixture credentials and verify compilation; they are not privately provisioned device builds. See [release policy](RELEASING.md) for the distinction between commits, builds, and releases.
 
 **Migration:** rebuild and flash both endpoints. Session-enabled firmware requires the new handshake on both TX and RX; it cannot exchange application packets with earlier MurmurLRS images. The full-phrase key format is incompatible with older UID-derived firmware, even for the same phrase. Changing the phrase in the device's WiFi UI changes ELRS binding settings but does not replace the compiled encryption key; rebuild both endpoints to change that key. Firmware images and build directories contain the key and must be treated as secret.
 
