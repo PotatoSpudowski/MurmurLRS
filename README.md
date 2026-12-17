@@ -19,6 +19,8 @@ MurmurLRS is an open-source radio-link security project that adds Ascon-128 pack
 > [!WARNING]
 > **Use v0.10.0 for bench tests only. Do not fly.**
 > If the transmitter receives no authenticated telemetry for five seconds, it stops sending control commands. This can happen even when the receiver can still hear the transmitter. Both directions must work to restore control.
+>
+> Thanks to [MUSTARDTIGERFPV for reporting this issue](https://github.com/ExpressLRS/ExpressLRS/discussions/1861#discussioncomment-20471232). We reproduced the loss of control commands in a host test and are working on a fix.
 
 ## Quick facts
 
