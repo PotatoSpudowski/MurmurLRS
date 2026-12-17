@@ -55,6 +55,8 @@ Use the same MurmurLRS revision, binding phrase, and compatible RF settings on b
 
 - **Forward secrecy** ([#14](https://github.com/PotatoSpudowski/MurmurLRS/issues/14)). Ephemeral key agreement is under discussion. The current PSK-based session protocol does not provide forward secrecy.
 
+- **Optional stronger authentication tag** ([#24](https://github.com/PotatoSpudowski/MurmurLRS/issues/24)). A 32-bit tag mode for users who need stronger forgery resistance and accept extra airtime or a packet layout change. The current 14-bit and 16-bit tags remain the default.
+
 ---
 
 ## Getting started
@@ -112,6 +114,7 @@ RC/data packet sizes and air rates stay unchanged; the authentication tag replac
 ## Security limits
 
 - Authentication tags are only 14 or 16 bits. An idealized single independent tag guess succeeds with probability 1/16,384 or 1/65,536; trying several counter candidates increases the number of verification opportunities.
+  An optional stronger 32-bit tag mode is tracked in [#24](https://github.com/PotatoSpudowski/MurmurLRS/issues/24).
 - Phrase derivation is a fast hash, not password stretching. The ELRS UID also permits checking phrase guesses, so use a high-entropy, unique phrase. Disclosure of the UID alone no longer directly determines the key.
 - Session freshness depends on boot entropy. The firmware negotiates directional traffic keys before accepting application packets, preserves replay history through rate/connection changes, and suspends traffic for rekey before counter exhaustion. On-device entropy and restart behavior require hardware validation.
 - SYNC packets remain cleartext and use the stock CRC; they are not authenticated by the packet AEAD.
