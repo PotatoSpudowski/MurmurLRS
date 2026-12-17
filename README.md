@@ -16,6 +16,10 @@
 
 MurmurLRS is an open-source radio-link security project that adds Ascon-128 packet encryption, truncated authentication tags, and keyed frequency hopping to ExpressLRS. Packet sizes stay unchanged; cleartext SYNC packets are still used for radio synchronization. Protocol guarantees and current limitations are documented below.
 
+> [!WARNING]
+> **Use v0.10.0 for bench tests only. Do not fly.**
+> If the transmitter receives no authenticated telemetry for five seconds, it stops sending control commands. This can happen even when the receiver can still hear the transmitter. Both directions must work to restore control.
+
 ## Quick facts
 
 - **What it is:** encrypted and authenticated ExpressLRS for FPV and RC links. It uses Ascon-128 AEAD, 14-bit tags for standard packets, 16-bit tags for full-resolution packets, keyed frequency hopping (FHSSv2), a replay window, and authenticated session keys.
