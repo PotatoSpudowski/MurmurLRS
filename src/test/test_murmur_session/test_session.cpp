@@ -255,6 +255,7 @@ void test_frame_reordering_duplicates_and_missing_chunk() {
     MurmurSessionFrames sender, receiver;
     uint8_t message[50], out[50], frames[10][6];
     for (unsigned i=0; i<50; ++i) message[i]=i;
+    message[1]=0xEE; // not a handshake type: all 50 bytes in 10 fragments
     sender.queue(message);
     for (auto &frame : frames) TEST_ASSERT_TRUE(sender.next(frame));
     TEST_ASSERT_FALSE(sender.next(frames[0]));
@@ -262,10 +263,14 @@ void test_frame_reordering_duplicates_and_missing_chunk() {
         TEST_ASSERT_FALSE(receiver.receive(frames[i], 6, out));
         TEST_ASSERT_FALSE(receiver.receive(frames[i], 6, out));
     }
-    sender.queue(message); // same ID; missing fragment can arrive on a retry
-    uint8_t frame[6]; sender.next(frame);
+    sender.queue(message); // same ID; the missing fragment arrives on a retry
+    uint8_t frame[6];
+    unsigned sent = 0;
+    bool complete = false;
+    while (!complete && sender.next(frame)) { ++sent; complete = receiver.receive(frame, 6, out); }
+    TEST_ASSERT_TRUE(complete);
+    TEST_ASSERT_EQUAL_UINT(10, sent); // the retry pass starts one fragment later
     TEST_ASSERT_EQUAL_UINT8_ARRAY(frames[0], frame, 6);
-    TEST_ASSERT_TRUE(receiver.receive(frame, 6, out));
     TEST_ASSERT_EQUAL_UINT8_ARRAY(message, out, 50);
 }
 void test_malformed_and_conflicting_frames() {
@@ -290,21 +295,24 @@ void test_fragmented_handshake_under_loss_and_duplicates() {
     uint8_t out[50], assembled[50], frame[6];
     unsigned txActivations=0, rxActivations=0;
     p.tx.start(out); tf.queue(out);
+    // A retry goes out in the same slot, as MurmurLink sends without gaps.
+    auto take=[&](MurmurSessionFrames &f, S &s) {
+        if (f.next(frame)) return true;
+        if (!s.retry(out)) return false;
+        f.queue(out);
+        return f.next(frame);
+    };
     for (unsigned slot=0; slot<2000 && !p.tx.active(); ++slot) {
-        if (!tf.next(frame)) {
-            if (p.tx.retry(out)) tf.queue(out);
-        } else if (slot%4 != 0 && rf.receive(frame, 6, assembled)) {
-            auto result=p.rx.receive(assembled, 50, out);
+        if (take(tf, p.tx) && slot%4 != 0 && rf.receive(frame, 6, assembled)) {
+            auto result=p.rx.receiveFramed(assembled, out);
             rxActivations += !!(result&S::Activated);
             if (result&S::Send) rf.queue(out);
         }
-        if (!rf.next(frame)) {
-            if (p.rx.retry(out)) rf.queue(out);
-        } else if (slot%5 != 0) {
+        if (take(rf, p.rx) && slot%5 != 0) {
             bool complete=tf.receive(frame, 6, assembled);
             tf.receive(frame, 6, out); // duplicate fragment
             if (complete) {
-                auto result=p.tx.receive(assembled, 50, out);
+                auto result=p.tx.receiveFramed(assembled, out);
                 txActivations += !!(result&S::Activated);
                 if (result&S::Send) tf.queue(out);
             }
@@ -313,6 +321,67 @@ void test_fragmented_handshake_under_loss_and_duplicates() {
     TEST_ASSERT_EQUAL_UINT(1, txActivations);
     TEST_ASSERT_EQUAL_UINT(1, rxActivations);
     checkKeys(p.tx, p.rx);
+}
+// Pass a message through a sender and receiver, return its fragment count.
+static unsigned carry(const uint8_t message[50], uint8_t out[50], unsigned drop = 99) {
+    MurmurSessionFrames sender, receiver;
+    uint8_t frame[6];
+    unsigned count = 0;
+    bool complete = false;
+    sender.queue(message);
+    while (sender.next(frame)) {
+        if (count++ != drop) complete = receiver.receive(frame, 6, out) || complete;
+    }
+    TEST_ASSERT_EQUAL(drop >= count, complete);
+    return count;
+}
+void test_packed_handshake_uses_22_fragments() {
+    Pair p;
+    uint8_t wire[50], hello[50], reply[50], confirm[50], ready[50], out[50];
+    TEST_ASSERT_EQUAL(S::Send, p.tx.start(hello));
+    TEST_ASSERT_EQUAL_UINT(7, carry(hello, wire));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(hello, wire, 50); // the omitted RX challenge is zero
+    TEST_ASSERT_EQUAL(S::Send, p.rx.receiveFramed(wire, reply));
+    TEST_ASSERT_EQUAL_UINT(7, carry(reply, wire));
+    TEST_ASSERT_EQUAL(S::Send, p.tx.receiveFramed(wire, confirm));
+    TEST_ASSERT_EQUAL_UINT(4, carry(confirm, wire));
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receiveFramed(wire, ready));
+    // A repeated CONFIRM re-sends READY without a second activation.
+    TEST_ASSERT_EQUAL(S::Send, p.rx.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(ready, out, 50);
+    TEST_ASSERT_EQUAL_UINT(4, carry(ready, wire));
+    TEST_ASSERT_EQUAL(S::Activated, p.tx.receiveFramed(wire, out));
+    checkKeys(p.tx, p.rx);
+    // A message missing one fragment never completes.
+    TEST_ASSERT_EQUAL_UINT(4, carry(ready, wire, 2));
+}
+void test_packed_messages_stay_authenticated() {
+    Pair p;
+    uint8_t hello[50], reply[50], confirm[50], wire[50], packed[50], out[50];
+    p.tx.start(hello);
+    carry(hello, wire);
+    p.rx.receiveFramed(wire, reply);
+    carry(reply, wire);
+    p.tx.receiveFramed(wire, confirm);
+    // p.rx now waits for CONFIRM and p.tx for READY; both would answer an
+    // intact HELLO or REPLY repeat. Flip every bit the wire carries.
+    const struct { const uint8_t *message; S &to; unsigned bytes; } cases[] = {
+        {hello, p.rx, 34}, {reply, p.tx, 34}, {confirm, p.rx, 18}};
+    for (const auto &c : cases) {
+        MurmurSessionFrames::pack(c.message, packed);
+        MurmurSessionFrames::unpack(packed, wire);
+        TEST_ASSERT_NOT_EQUAL(S::Ignored, c.message == confirm ? S::Send : c.to.receiveFramed(wire, out));
+        for (unsigned bit = 0; bit < c.bytes * 8; ++bit) {
+            uint8_t bad[50];
+            memcpy(bad, packed, 50);
+            bad[bit / 8] ^= 1 << (bit % 8);
+            MurmurSessionFrames::unpack(bad, wire);
+            TEST_ASSERT_EQUAL(S::Ignored, c.to.receiveFramed(wire, out));
+        }
+    }
+    MurmurSessionFrames::pack(confirm, packed);
+    MurmurSessionFrames::unpack(packed, wire);
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receiveFramed(wire, out));
 }
 void test_frame_id_wrap_and_bounded_memory() {
     MurmurSessionFrames sender, receiver;
@@ -345,6 +414,8 @@ int main() {
     RUN_TEST(test_frame_reordering_duplicates_and_missing_chunk);
     RUN_TEST(test_malformed_and_conflicting_frames);
     RUN_TEST(test_fragmented_handshake_under_loss_and_duplicates);
+    RUN_TEST(test_packed_handshake_uses_22_fragments);
+    RUN_TEST(test_packed_messages_stay_authenticated);
     RUN_TEST(test_frame_id_wrap_and_bounded_memory);
     return UNITY_END();
 }

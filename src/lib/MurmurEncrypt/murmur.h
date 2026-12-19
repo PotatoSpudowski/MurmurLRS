@@ -48,6 +48,20 @@ bool murmur_decrypt_packet(const uint8_t enc_key[16],
                            uint16_t received_mac, uint8_t mac_bits);
 
 /* ------------------------------------------------------------------ */
+/*  Keyed authenticator for cleartext control frames (SYNC)            */
+/* ------------------------------------------------------------------ */
+
+/* Authenticate-only tag over `data` (as associated data) with the shared
+ * master key and a fixed, domain-separated nonce. Replaces the stock CRC on
+ * SYNC packets, so only a peer holding the binding phrase can produce a SYNC
+ * the receiver accepts. The frame stays cleartext; nothing is encrypted.
+ * Returns the tag truncated to mac_bits (14 or 16), keeping the high bits, as
+ * the packet MAC does. */
+uint16_t murmur_frame_mac(const uint8_t key[16],
+                          const uint8_t *data, uint8_t data_len,
+                          uint8_t mac_bits);
+
+/* ------------------------------------------------------------------ */
 /*  FHSS sequence generation (ASCON-XOF keyed CSPRNG)                  */
 /* ------------------------------------------------------------------ */
 

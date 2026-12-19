@@ -107,6 +107,33 @@ bool murmur_decrypt_packet(const uint8_t enc_key[16],
 }
 
 /* ------------------------------------------------------------------ */
+/*  Keyed authenticator for cleartext control frames (SYNC)            */
+/* ------------------------------------------------------------------ */
+
+uint16_t murmur_frame_mac(const uint8_t key[16],
+                          const uint8_t *data, uint8_t data_len,
+                          uint8_t mac_bits)
+{
+    uint8_t nonce[16];
+    uint8_t tag[16];
+
+    memset(nonce, 0, 16);
+    /* Separation from the packet MACs is primarily by key: this uses the shared
+     * master key, while data packets use derived session keys. As belt and
+     * suspenders the direction byte (nonce[5]) is 2, a value data packets
+     * (0 uplink, 1 downlink) never use. Authenticate only: data is passed as
+     * associated data, the message length is zero, so nothing is encrypted and
+     * a fixed nonce is a deterministic MAC. */
+    nonce[5] = 2;
+    ascon128_encrypt(key, nonce, data, data_len, NULL, 0, tag);
+
+    uint16_t truncated = ((uint16_t)tag[0] << 8) | tag[1];
+    if (mac_bits < 16)
+        truncated >>= (16 - mac_bits);
+    return truncated;
+}
+
+/* ------------------------------------------------------------------ */
 /*  FHSS sequence generation (ASCON-XOF keyed CSPRNG)                  */
 /* ------------------------------------------------------------------ */
 

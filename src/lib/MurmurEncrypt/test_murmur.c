@@ -644,6 +644,55 @@ static void test_ota8_full_header_authenticated(void)
 }
 
 /* ================================================================== */
+/*  SYNC frame authentication (murmur_frame_mac)                       */
+/* ================================================================== */
+
+static void test_frame_mac_roundtrip_14(void)
+{
+    TEST("Frame MAC: 14-bit tag is deterministic and fits");
+    uint8_t key[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t data[7] = {0x02,0x05,0x7a,0x03,0x00,0x4d,0x75}; /* a SYNC CRC region */
+    uint16_t a = murmur_frame_mac(key, data, 7, 14);
+    uint16_t b = murmur_frame_mac(key, data, 7, 14);
+    ASSERT_EQ(a, b, "tag not deterministic");
+    ASSERT_EQ(a < (1u << 14), 1, "tag exceeds 14 bits");
+    PASS();
+}
+
+static void test_frame_mac_roundtrip_16(void)
+{
+    TEST("Frame MAC: 16-bit tag is deterministic (OTA8 SYNC)");
+    uint8_t key[16] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+    uint8_t data[11] = {0x02,0x05,0x7a,0x03,0x00,0x4d,0x75,0,0,0,0};
+    uint16_t a = murmur_frame_mac(key, data, 11, 16);
+    uint16_t b = murmur_frame_mac(key, data, 11, 16);
+    ASSERT_EQ(a, b, "tag not deterministic");
+    PASS();
+}
+
+static void test_frame_mac_wrong_key(void)
+{
+    TEST("Frame MAC: wrong key yields a different tag");
+    uint8_t k1[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t k2[16] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+    uint8_t data[7] = {0x02,0x05,0x7a,0x03,0x00,0x4d,0x75};
+    ASSERT_EQ(murmur_frame_mac(k1, data, 7, 14) != murmur_frame_mac(k2, data, 7, 14), 1,
+              "a key-less forger must not reproduce the tag");
+    PASS();
+}
+
+static void test_frame_mac_tampered(void)
+{
+    TEST("Frame MAC: tampered content changes the tag");
+    uint8_t key[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t data[7] = {0x02,0x05,0x7a,0x03,0x00,0x4d,0x75};
+    uint16_t a = murmur_frame_mac(key, data, 7, 14);
+    data[3] ^= 0x01; /* e.g. the rate field */
+    ASSERT_EQ(a != murmur_frame_mac(key, data, 7, 14), 1, "content not bound");
+    PASS();
+}
+
+/* ================================================================== */
 /*  Main                                                               */
 /* ================================================================== */
 
@@ -686,6 +735,10 @@ int main(void)
     test_fhss_seq_different_domains(); test_fhss_seq_different_keys();
     test_fhss_seq_small_domain(); test_fhss_seq_3ch_rejection_sampling();
     test_fhss_seq_80ch();
+
+    printf("\n[SYNC frame MAC]\n");
+    test_frame_mac_roundtrip_14(); test_frame_mac_roundtrip_16();
+    test_frame_mac_wrong_key(); test_frame_mac_tampered();
 
     printf("\n[Integration]\n");
     test_full_flow(); test_forgery_rejected();

@@ -201,8 +201,71 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
     return Ignored;
 }
 
+uint8_t MurmurSession::receiveFramed(const uint8_t in[MessageSize], uint8_t out[MessageSize])
+{
+    // The tag still covers the whole transcript, so a filled-in challenge that
+    // the sender did not use fails exactly as a wrong one on the wire would.
+    uint8_t full[MessageSize];
+    memcpy(full, in, MessageSize);
+    uint8_t result;
+    if (in[1] == Reply) {
+        memcpy(full + 2, pending_, 16);
+        result = receive(full, MessageSize, out);
+    } else if (in[1] == Confirm || in[1] == Ready) {
+        memcpy(full + 2, pending_, 32);
+        result = receive(full, MessageSize, out);
+        // A repeated CONFIRM for the active session re-sends READY.
+        if (result == Ignored && active_ && !equal(pending_, completed_, 32)) {
+            memcpy(full + 2, completed_, 32);
+            result = receive(full, MessageSize, out);
+        }
+    } else {
+        result = receive(full, MessageSize, out);
+    }
+    clean(full);
+    return result;
+}
+
+uint8_t MurmurSessionFrames::pack(const uint8_t message[MurmurSession::MessageSize], uint8_t wire[50])
+{
+    memset(wire, 0, 50);
+    memcpy(wire, message, 2);
+    switch (message[1]) {
+    case 1: // HELLO: TX challenge, tag (the RX challenge is zero)
+        memcpy(wire + 2, message + 2, 16);
+        memcpy(wire + 18, message + 34, 16);
+        return 7;
+    case 2: // REPLY: RX challenge, tag (the TX knows its own challenge)
+        memcpy(wire + 2, message + 18, 32);
+        return 7;
+    case 3: case 4: // CONFIRM, READY: tag only (both sides know both challenges)
+        memcpy(wire + 2, message + 34, 16);
+        return 4;
+    default:
+        memcpy(wire, message, 50);
+        return 10;
+    }
+}
+
+void MurmurSessionFrames::unpack(const uint8_t wire[50], uint8_t message[MurmurSession::MessageSize])
+{
+    memset(message, 0, 50);
+    memcpy(message, wire, 2);
+    switch (wire[1]) {
+    case 1: memcpy(message + 2, wire + 2, 16); memcpy(message + 34, wire + 18, 16); break;
+    case 2: memcpy(message + 18, wire + 2, 32); break;
+    case 3: case 4: memcpy(message + 34, wire + 2, 16); break;
+    default: memcpy(message, wire, 50); break;
+    }
+}
+
+static uint8_t fragments(uint8_t type)
+{
+    return type >= 1 && type <= 2 ? 7 : type >= 3 && type <= 4 ? 4 : 10;
+}
+
 MurmurSessionFrames::MurmurSessionFrames()
-    : seen_(0), sendId_(0), receiveId_(0), cursor_(0),
+    : seen_(0), sendId_(0), receiveId_(0), cursor_(0), count_(10), pass_(0),
       haveOutgoing_(false), sending_(false), receiving_(false)
 {
     memset(outgoing_, 0, sizeof(outgoing_));
@@ -211,11 +274,14 @@ MurmurSessionFrames::MurmurSessionFrames()
 
 void MurmurSessionFrames::queue(const uint8_t message[MurmurSession::MessageSize])
 {
+    uint8_t wire[50];
+    const uint8_t count = pack(message, wire);
     // Preserve partial delivery across retransmissions, including ID wrap.
-    if (!haveOutgoing_ || memcmp(outgoing_, message, sizeof(outgoing_))) {
-        memcpy(outgoing_, message, sizeof(outgoing_));
+    if (!haveOutgoing_ || memcmp(outgoing_, wire, sizeof(outgoing_))) {
+        memcpy(outgoing_, wire, sizeof(outgoing_));
+        count_ = count;
         sendId_ = (sendId_ + 1) & 15;
-        cursor_ = 0;
+        cursor_ = pass_ = 0;
     }
     haveOutgoing_ = sending_ = true;
 }
@@ -223,10 +289,14 @@ void MurmurSessionFrames::queue(const uint8_t message[MurmurSession::MessageSize
 bool MurmurSessionFrames::next(uint8_t out[FrameSize])
 {
     if (!sending_) return false;
-    out[0] = (sendId_ << 4) | cursor_;
-    memcpy(out + 1, outgoing_ + cursor_ * 5, 5);
-    if (++cursor_ == 10) {
+    // Each pass starts one fragment later, as MurmurLink does, so loss that
+    // repeats with the pass length cannot hit the same fragment every time.
+    const uint8_t index = (cursor_ + pass_) % count_;
+    out[0] = (sendId_ << 4) | index;
+    memcpy(out + 1, outgoing_ + index * 5, 5);
+    if (++cursor_ == count_) {
         cursor_ = 0;
+        ++pass_;
         sending_ = false;
     }
     return true;
@@ -254,8 +324,10 @@ bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
     }
     memcpy(incoming_ + index * 5, frame + 1, 5);
     seen_ |= bit;
-    if (seen_ != 0x3FF) return false;
-    memcpy(out, incoming_, sizeof(incoming_));
+    // Fragment 0 carries the type, which sets the fragment count.
+    const uint16_t all = (1u << fragments(incoming_[1])) - 1;
+    if (!(seen_ & 1) || (seen_ & all) != all) return false;
+    unpack(incoming_, out);
     seen_ = 0;
     return true;
 }
