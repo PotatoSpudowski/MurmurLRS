@@ -126,7 +126,7 @@ RC/data packet sizes and air rates stay unchanged; the authentication tag replac
 - SYNC packets remain cleartext and use the stock CRC; they are not authenticated by the packet AEAD.
 - No forward secrecy is implemented. The project does not claim resistance to physical key extraction, jamming, or all packet injection attacks.
 
-The [authenticated session protocol](src/lib/MurmurSession/README.md) is integrated into TX/RX through bounded radio mailboxes. It provides two-way challenge exchange, separate directional keys, retry-safe confirmation, and recovery after loss of authenticated downlink. Encrypted mode requires return traffic: telemetry Off/Disarmed-Off uses 1:16, very sparse ratios are capped, and RX Force Telemetry Off is ignored. Handshake and recovery temporarily suspend application traffic.
+The [authenticated session protocol](src/lib/MurmurSession/README.md) is integrated into TX/RX through bounded radio mailboxes. It provides two-way challenge exchange, separate directional keys, retry-safe confirmation, and rekeying after a receiver reboot. Encrypted mode requires return traffic: telemetry Off/Disarmed-Off uses 1:16, very sparse ratios are capped, and RX Force Telemetry Off is ignored. The initial handshake suspends application traffic. Telemetry loss alone does not: the TX keeps sending RC, and after a receiver reboot it keeps the current keys until the receiver answers a new handshake.
 
 These constraints need to be considered together; cipher test vectors alone do not establish the security of the radio protocol. See [the PrivacyLRS discussion](https://github.com/PotatoSpudowski/MurmurLRS/issues/16) and [session-key proposal](https://github.com/PotatoSpudowski/MurmurLRS/issues/14).
 

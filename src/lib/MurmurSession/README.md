@@ -110,11 +110,13 @@ structural bounds, not measurements of device execution time.
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
 - TX starts at boot and retries every ten seconds until an attempt completes.
   Losing the downlink does not end a session: like stock ELRS, the TX keeps
-  sending RC. It restarts negotiation when the RX reports having no keys (two
-  idle session envelopes and no accepted encrypted downlink for one second,
-  e.g. after an RX reboot) or when its counter is exhausted. Starting a new TX
-  exchange suspends application traffic. No plaintext or
-  persistent-master-key data fallback exists.
+  sending RC. When the RX reports having no keys (two idle session envelopes
+  and no accepted encrypted downlink for one second, e.g. after an RX reboot),
+  the TX starts a new exchange but keeps its current keys and RC until an
+  authenticated REPLY arrives, because idle envelopes carry no
+  authentication. Counter exhaustion restarts negotiation and suspends
+  application traffic. No plaintext or persistent-master-key data fallback
+  exists.
 - RX repeats READY until authenticated uplink proves the TX received it. Repeated
   confirmations never reinstall keys. HELLO replies are limited to one in 16
   downlink opportunities while the RX has recent authenticated traffic.
