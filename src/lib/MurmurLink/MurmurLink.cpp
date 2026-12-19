@@ -18,9 +18,15 @@ void MurmurLink::publish(const uint8_t message[50])
     MurmurLock lock;
     if (!output_ || memcmp(wire, outgoing_, 50)) {
         memcpy(outgoing_, wire, 50);
+        // Take the ID from the message's random bytes: a rebooted sender does not
+        // start again at the IDs of its previous session, and a message sent again
+        // after another one keeps its ID, so the peer keeps its fragments.
+        id_ = wire[2] & 15;
+        // Start a whole pass, at the next pass's first fragment: quick changes between
+        // messages still cover every fragment instead of always restarting at 0.
+        const uint8_t pass = (cursor_ + fragments_ - 1) / fragments_;
         fragments_ = fragments;
-        id_ = (id_ + 1) & 15;
-        cursor_ = 0;
+        cursor_ = (pass % fragments) * fragments;
     }
     output_ = true;
 }
@@ -138,6 +144,7 @@ void MurmurLink::poll(uint32_t now)
     // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
     { MurmurLock lock; if (tx_ && ready_ && !probing_) return; }
     const uint8_t result = session_.receiveFramed(message, out);
+    if (result != MurmurSession::Ignored) assembler_.used();
     if (result & MurmurSession::Activated) {
         uint8_t up[16], down[16];
         session_.getKeys(up, down);

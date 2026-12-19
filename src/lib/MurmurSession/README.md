@@ -86,12 +86,14 @@ fragments (version, type, one 16-byte challenge, tag), CONFIRM and READY four
 packets, before retries and other RF traffic. Fragment 0 carries the type,
 which sets the fragment count. Any other type is sent whole in ten fragments.
 This fits the six-byte standard payload and also fits the full-resolution
-payload without growing OTA packet sizes. The transfer ID wraps at 16; it is an
-assembly aid, not an authentication or replay mechanism.
+payload without growing OTA packet sizes. On the radio link the transfer ID is
+four bits of the message's random bytes, so a message sent again keeps its ID;
+it is an assembly aid, not an authentication or replay mechanism.
 
-Assembly uses a fixed 50-byte buffer and bitmap. Out-of-order fragments are
-accepted, identical duplicates ignored, and conflicting duplicates discard the
-partial assembly. Retransmitting the same message retains its transfer ID and
+Assembly uses two fixed slots, so frames of another message do not discard the
+one in progress. Each slot keeps up to two copies of every fragment and uses the
+one heard more often lately. Out-of-order fragments are accepted and identical
+duplicates ignored. Retransmitting the same message retains its transfer ID and
 send position so repeated HELLOs cannot continually restart a pending response.
 Fragment assembly alone never authenticates a message; the caller must pass the
 complete result through `MurmurSession::receiveFramed()`, which fills the
