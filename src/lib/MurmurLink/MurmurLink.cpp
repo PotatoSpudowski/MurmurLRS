@@ -24,8 +24,10 @@ void MurmurLink::publish(const uint8_t message[50])
 
 void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
 {
-    if ((frame[0] & 15) >= 10) return;
     MurmurLock lock;
+    // A peer without keys fills its slots with idle envelopes (index 15).
+    if ((frame[0] & 15) == 15 && idle_ < 255) ++idle_;
+    if ((frame[0] & 15) >= 10) return;
     if (count_ == 8) return; // Drop whole frames on overflow; sender cycles them.
     memcpy(incoming_[(head_ + count_) % 8], frame, 6);
     ++count_;
@@ -50,6 +52,7 @@ void ICACHE_RAM_ATTR MurmurLink::authenticated()
     MurmurLock lock;
     goodData_ = true;
     haveData_ = true;
+    idle_ = 0;
     // Valid uplink proves TX received READY. Stop repeating READY only then.
     if (!tx_ && output_ && outgoing_[1] == 4) output_ = false;
 }
@@ -76,19 +79,22 @@ void ICACHE_RAM_ATTR MurmurLink::requestRestart()
 void MurmurLink::poll(uint32_t now)
 {
     bool restart, ready;
+    uint8_t idle;
     {
         MurmurLock lock;
         if (goodData_) { lastGood_ = now; goodData_ = false; }
         restart = restart_;
         restart_ = false;
         ready = ready_;
+        idle = idle_;
         healthy_ = ready_ && now - lastGood_ < 1000;
     }
     uint8_t out[50];
-    // Loss of authenticated downlink includes independent RX reboot. Do not
-    // derive a new key from a reset public counter or keep sending stale RC.
+    // Telemetry loss alone keeps the session, like stock ELRS keeps sending RC.
+    // Rekey only when the RX shows it has no keys (idle envelopes and no
+    // authenticated downlink, e.g. after an RX reboot) or an attempt expires.
     if (tx_ && (!started_ || restart ||
-        (ready ? now - lastGood_ >= 5000 : now - lastStart_ >= 10000))) {
+        (ready ? idle >= 2 && now - lastGood_ >= 1000 : now - lastStart_ >= 10000))) {
         {
             MurmurLock lock;
             ready_ = false;
@@ -126,6 +132,7 @@ void MurmurLink::poll(uint32_t now)
             output_ = false;
             goodData_ = false;
             haveData_ = false;
+            idle_ = 0;
             lastGood_ = now;
         }
         clean(up); clean(down);
