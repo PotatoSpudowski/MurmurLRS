@@ -478,6 +478,45 @@ void test_frame_id_wrap_and_bounded_memory() {
     TEST_ASSERT_LESS_THAN_UINT(256, sizeof(MurmurSession));
     TEST_ASSERT_LESS_THAN_UINT(320, sizeof(MurmurSessionFrames));
 }
+// The TX gives up on an exchange (10 s retry) and starts a new one. A copy of the
+// old exchange's CONFIRM must not complete it: the new exchange must still complete.
+void test_abandoned_exchange_cannot_complete_later() {
+    Rng tr(10), rr(60);
+    S tx(true, master, Rng::fill, &tr), rx(false, master, Rng::fill, &rr);
+    uint8_t ha[50], ra[50], ca[50], hb[50], rb[50], cb[50], ready[50], out[50];
+    rx.tick(1000);
+    tx.start(ha);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, 50, ra));
+    TEST_ASSERT_EQUAL(S::Send, tx.receive(ra, 50, ca)); // this CONFIRM never arrives
+    rx.tick(9000);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, 50, out)); // a late copy does not refresh it
+    rx.tick(11000);
+    tx.start(hb);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(hb, 50, rb));
+    TEST_ASSERT_EQUAL(S::Send, tx.receive(rb, 50, cb));
+    TEST_ASSERT_EQUAL(S::Ignored, rx.receive(ca, 50, out));
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, rx.receive(cb, 50, ready));
+    TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, 50, out));
+    checkKeys(tx, rx);
+}
+// Within a few seconds of its last HELLO, a displaced exchange still completes.
+void test_recent_displaced_exchange_completes() {
+    Rng tr(10), rr(60);
+    S tx(true, master, Rng::fill, &tr), rx(false, master, Rng::fill, &rr);
+    uint8_t oldHello[50], hello[50], reply[50], confirm[50], ready[50], out[50];
+    tx.start(oldHello);
+    tx.start(hello);
+    rx.tick(5000);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, 50, reply));
+    rx.tick(6000);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, 50, out)); // repeated: still current
+    rx.tick(9500);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(oldHello, 50, out));
+    TEST_ASSERT_EQUAL(S::Send, tx.receive(reply, 50, confirm));
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, rx.receive(confirm, 50, ready));
+    TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, 50, out));
+    checkKeys(tx, rx);
+}
 void test_older_hello_does_not_displace_the_exchange() {
     Rng tr(10), rr(60);
     S tx(true, master, Rng::fill, &tr), rx(false, master, Rng::fill, &rr);
@@ -523,5 +562,7 @@ int main() {
     RUN_TEST(test_two_messages_under_one_id_use_the_majority);
     RUN_TEST(test_used_slot_is_reused_and_stale_one_expires);
     RUN_TEST(test_older_hello_does_not_displace_the_exchange);
+    RUN_TEST(test_abandoned_exchange_cannot_complete_later);
+    RUN_TEST(test_recent_displaced_exchange_completes);
     return UNITY_END();
 }

@@ -172,8 +172,11 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
         // An older HELLO arriving between the TX's retransmissions must not cost the
         // exchange it displaces: keep that one, answer it again with the same
         // challenge when its HELLO returns, and let its CONFIRM still complete it.
-        if (phase_ == ReplySent && haveSpare_ && equal(transcript, spare_, 16)) {
+        if (phase_ == ReplySent && spareFresh() && equal(transcript, spare_, 16)) {
             swap32(pending_, spare_);
+            const uint32_t at = pendingAt_;
+            pendingAt_ = spareAt_;
+            spareAt_ = at;
             message(Reply, pending_, out);
             return Send;
         }
@@ -181,8 +184,10 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
         if (!fresh(nonce)) return EntropyFailed;
         if (phase_ == ReplySent) {
             memcpy(spare_, pending_, 32);
+            spareAt_ = pendingAt_;
             haveSpare_ = true;
         }
+        pendingAt_ = now_;
         memcpy(pending_, transcript, 16);
         memcpy(pending_ + 16, nonce, 16);
         clean(nonce);
@@ -211,7 +216,7 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
             message(Ready, completed_, out);
             return Send;
         }
-        if (phase_ == ReplySent && haveSpare_ && equal(transcript, spare_, 32)) swap32(pending_, spare_);
+        if (phase_ == ReplySent && spareFresh() && equal(transcript, spare_, 32)) swap32(pending_, spare_);
         if (phase_ != ReplySent || !equal(transcript, pending_, 32)) return Ignored;
         activate();
         message(Ready, completed_, out);
@@ -244,7 +249,7 @@ uint8_t MurmurSession::receiveFramed(const uint8_t in[MessageSize], uint8_t out[
             result = receive(full, MessageSize, out);
         }
         // A CONFIRM for the exchange an old HELLO displaced.
-        if (result == Ignored && !isTx_ && haveSpare_ && in[1] == Confirm) {
+        if (result == Ignored && !isTx_ && spareFresh() && in[1] == Confirm) {
             memcpy(full + 2, spare_, 32);
             result = receive(full, MessageSize, out);
         }

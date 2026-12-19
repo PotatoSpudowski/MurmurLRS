@@ -143,6 +143,7 @@ void MurmurLink::poll(uint32_t now)
     if (!assembler_.receive(frame, 6, message)) return;
     // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
     { MurmurLock lock; if (tx_ && ready_ && !probing_) return; }
+    session_.tick(now);
     const uint8_t result = session_.receiveFramed(message, out);
     if (result != MurmurSession::Ignored) assembler_.used();
     if (result & MurmurSession::Activated) {

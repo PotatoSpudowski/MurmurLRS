@@ -27,6 +27,9 @@ public:
     // wire omits (the receiver's own challenges) before the usual checks.
     uint8_t receiveFramed(const uint8_t message[MessageSize], uint8_t out[MessageSize]);
     bool retry(uint8_t out[MessageSize]) const;
+    // Current time in ms, for the age of a displaced exchange (RX). Without calls,
+    // every exchange counts as new.
+    void tick(uint32_t now) { now_ = now; }
     bool getKeys(uint8_t uplink[16], uint8_t downlink[16]) const;
     bool active() const { return active_; }
 
@@ -40,6 +43,14 @@ private:
     uint8_t master_[16], lastNonce_[16];
     uint8_t pending_[32], completed_[32]; // TX challenge || RX challenge
     uint8_t spare_[32]; // RX: the exchange the latest new HELLO displaced
+    // RX: when pending_ and spare_ were first answered. A displaced exchange stays
+    // usable for kSpareMs from then, and repeated HELLOs do not extend it. This is a
+    // trade-off: an exchange the TX gave up on can only come back if its HELLO first
+    // got through late, and a displaced exchange whose CONFIRM takes longer is lost.
+    // Either way the TX's 10 s retry recovers.
+    uint32_t now_ = 0, pendingAt_ = 0, spareAt_ = 0;
+    static constexpr uint32_t kSpareMs = 5000;
+    bool spareFresh() const { return haveSpare_ && now_ - spareAt_ < kSpareMs; }
     uint8_t uplink_[16], downlink_[16];
 
     bool fresh(uint8_t out[16]);
