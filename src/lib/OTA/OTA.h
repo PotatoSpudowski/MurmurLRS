@@ -238,6 +238,7 @@ void MurmurRecordSlotIgnored(const OTA_Packet_s *packet);
 bool MurmurSessionReady();
 bool MurmurSessionChanged();
 bool MurmurHasAuthenticatedData();
+bool MurmurNonceAligned();
 bool MurmurPrepareSessionPacket(OTA_Packet_s *packet);
 #endif
 

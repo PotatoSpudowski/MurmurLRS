@@ -183,6 +183,13 @@ bool ICACHE_RAM_ATTR MurmurHasAuthenticatedData()
     return murmur_link && murmur_link->hasAuthenticatedData();
 }
 
+bool ICACHE_RAM_ATTR MurmurNonceAligned()
+{
+    // Locked since the last counter reset (a disconnect or rate change), and the
+    // last authenticated packet used OtaNonce itself, not the slot before it.
+    return murmur_epoch_locked && murmur_candidate_nonce_offset == 0;
+}
+
 bool ICACHE_RAM_ATTR MurmurPrepareSessionPacket(OTA_Packet_s *packet)
 {
     MurmurLock lock;
