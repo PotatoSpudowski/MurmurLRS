@@ -100,7 +100,7 @@ void MurmurLink::poll(uint32_t now)
     // Idle envelopes (a keyless RX, e.g. after a reboot) with no authenticated
     // downlink only start a probe: they carry no authentication, so the current keys
     // stay in use until the RX answers a fresh HELLO with an authenticated REPLY.
-    const bool probe = ready && idle >= 2 && now - lastGood_ >= 1000 &&
+    const bool probe = ready && idle && now - lastGood_ >= 1000 &&
                        (!probing || now - lastStart_ >= 10000);
     if (tx_ && (!started_ || restart || probe || (!ready && now - lastStart_ >= 10000))) {
         {

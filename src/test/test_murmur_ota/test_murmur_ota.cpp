@@ -324,11 +324,13 @@ void test_handshake_through_production_ota_hooks()
             MurmurGetEncKey(master);
             MurmurSession peer(!localTx,master,fixtureRandom,&peerRandom);
             MurmurSessionFrames frames;
+            unsigned changes=0; // MurmurSessionChanged() fires once when the session becomes ready
             if (!localTx) { peer.start(message); frames.queue(message); }
             for (unsigned step=0; step<1000; ++step) {
                 OtaNonce=step;
                 MurmurTrackNonce();
                 MurmurPoll(step*2);
+                if (MurmurSessionChanged()) ++changes;
                 OTA_Packet_s packet{};
                 if (MurmurPrepareSessionPacket(&packet)) {
                     OtaGeneratePacketCrc(&packet);
@@ -350,6 +352,8 @@ void test_handshake_through_production_ota_hooks()
             }
             TEST_ASSERT_TRUE(MurmurSessionReady());
             TEST_ASSERT_TRUE(peer.active());
+            TEST_ASSERT_EQUAL(1,changes);
+            TEST_ASSERT_FALSE(MurmurSessionChanged());
             uint8_t up[16], down[16];
             peer.getKeys(up,down);
             OTA_Packet_s data{};

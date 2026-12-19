@@ -110,7 +110,7 @@ structural bounds, not measurements of device execution time.
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
 - TX starts at boot and retries every ten seconds until an attempt completes.
   Losing the downlink does not end a session: like stock ELRS, the TX keeps
-  sending RC. When the RX reports having no keys (two idle session envelopes
+  sending RC. When the RX reports having no keys (an idle session envelope
   and no accepted encrypted downlink for one second, e.g. after an RX reboot),
   the TX starts a new exchange but keeps its current keys and RC until an
   authenticated REPLY arrives, because idle envelopes carry no
