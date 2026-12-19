@@ -24,8 +24,10 @@ void MurmurLink::publish(const uint8_t message[50])
 
 void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
 {
-    if ((frame[0] & 15) >= 10) return;
     MurmurLock lock;
+    // A peer without keys fills its slots with idle envelopes (index 15).
+    if ((frame[0] & 15) == 15 && idle_ < 255) ++idle_;
+    if ((frame[0] & 15) >= 10) return;
     if (count_ == 8) return; // Drop whole frames on overflow; sender cycles them.
     memcpy(incoming_[(head_ + count_) % 8], frame, 6);
     ++count_;
@@ -36,6 +38,9 @@ bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6])
     MurmurLock lock;
     // While carrying valid traffic, a replayed HELLO must not monopolize TLM.
     if (!output_ || (healthy_ && outgoing_[1] == 2 && (++sparse_ & 15))) return false;
+    // While probing, HELLO takes every other uplink slot so RC keeps flowing on the
+    // current keys. The TLM 1:2 boost also halves uplink, so RC gets about a quarter.
+    if (probing_ && outgoing_[1] == 1 && (++sparse_ & 1)) return false;
     // Rotate the first fragment on each pass. A periodic RF loss or slow main
     // loop must not discard the same fragment forever on every retransmission.
     const uint8_t index = (cursor_ % 10 + cursor_ / 10) % 10;
@@ -50,14 +55,16 @@ void ICACHE_RAM_ATTR MurmurLink::authenticated()
     MurmurLock lock;
     goodData_ = true;
     haveData_ = true;
+    idle_ = 0;
     // Valid uplink proves TX received READY. Stop repeating READY only then.
-    if (!tx_ && output_ && outgoing_[1] == 4) output_ = false;
+    // It also means the TX still uses our keys, so a REPLY to a probe is not needed.
+    if (!tx_ && output_ && (outgoing_[1] == 4 || outgoing_[1] == 2)) output_ = false;
 }
 
 bool ICACHE_RAM_ATTR MurmurLink::ready() const
 {
     MurmurLock lock;
-    return ready_;
+    return ready_ && !probing_;
 }
 
 bool ICACHE_RAM_ATTR MurmurLink::hasAuthenticatedData() const
@@ -75,30 +82,40 @@ void ICACHE_RAM_ATTR MurmurLink::requestRestart()
 
 void MurmurLink::poll(uint32_t now)
 {
-    bool restart, ready;
+    bool restart, ready, probing;
+    uint8_t idle;
     {
         MurmurLock lock;
         if (goodData_) { lastGood_ = now; goodData_ = false; }
         restart = restart_;
         restart_ = false;
         ready = ready_;
+        idle = idle_;
         healthy_ = ready_ && now - lastGood_ < 1000;
+        // Authenticated downlink before any REPLY proves the RX still has keys.
+        if (probing_ && healthy_ && outgoing_[1] == 1) probing_ = output_ = false;
+        probing = probing_;
     }
     uint8_t out[50];
-    // Loss of authenticated downlink includes independent RX reboot. Do not
-    // derive a new key from a reset public counter or keep sending stale RC.
-    if (tx_ && (!started_ || restart ||
-        (ready ? now - lastGood_ >= 5000 : now - lastStart_ >= 10000))) {
+    // Telemetry loss alone keeps the session, like stock ELRS keeps sending RC.
+    // Idle envelopes (a keyless RX, e.g. after a reboot) with no authenticated
+    // downlink only start a probe: they carry no authentication, so the current keys
+    // stay in use until the RX answers a fresh HELLO with an authenticated REPLY.
+    const bool probe = ready && idle && now - lastGood_ >= 1000 &&
+                       (!probing || now - lastStart_ >= 10000);
+    if (tx_ && (!started_ || restart || probe || (!ready && now - lastStart_ >= 10000))) {
         {
             MurmurLock lock;
-            ready_ = false;
+            if (!probe) { ready_ = false; invalidate_(); }
+            probing_ = probe;
             output_ = false;
-            invalidate_();
         }
         uint8_t result = session_.start(out);
         started_ = true;
         lastStart_ = now;
         if (result & MurmurSession::Send) publish(out);
+        // No entropy for a probe: keep the session as it is and retry in 10 s.
+        else if (probe) { MurmurLock lock; probing_ = false; }
     } else if (restart) {
         MurmurLock lock;
         invalidate_();
@@ -115,6 +132,8 @@ void MurmurLink::poll(uint32_t now)
         --count_;
     }
     if (!assembler_.receive(frame, 6, message)) return;
+    // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
+    { MurmurLock lock; if (tx_ && ready_ && !probing_) return; }
     const uint8_t result = session_.receive(message, sizeof(message), out);
     if (result & MurmurSession::Activated) {
         uint8_t up[16], down[16];
@@ -123,9 +142,11 @@ void MurmurLink::poll(uint32_t now)
             MurmurLock lock;
             install_(up, down);
             ready_ = true;
+            probing_ = false;
             output_ = false;
             goodData_ = false;
             haveData_ = false;
+            idle_ = 0;
             lastGood_ = now;
         }
         clean(up); clean(down);

@@ -108,10 +108,15 @@ structural bounds, not measurements of device execution time.
   the main loop consumes at most one incoming fragment per iteration. Handshake
   HMAC/HKDF runs outside the shared critical section. Key publication, counters,
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
-- TX starts at boot and restarts negotiation after five seconds without accepted
-  encrypted downlink, or after ten seconds without completing an attempt.
-  Starting a new TX exchange suspends application traffic. No plaintext or
-  persistent-master-key data fallback exists.
+- TX starts at boot and retries every ten seconds until an attempt completes.
+  Losing the downlink does not end a session: like stock ELRS, the TX keeps
+  sending RC. When the RX reports having no keys (an idle session envelope
+  and no accepted encrypted downlink for one second, e.g. after an RX reboot),
+  the TX starts a new exchange but keeps its current keys and RC until an
+  authenticated REPLY arrives, because idle envelopes carry no
+  authentication. Counter exhaustion restarts negotiation and suspends
+  application traffic. No plaintext or persistent-master-key data fallback
+  exists.
 - RX repeats READY until authenticated uplink proves the TX received it. Repeated
   confirmations never reinstall keys. HELLO replies are limited to one in 16
   downlink opportunities while the RX has recent authenticated traffic.

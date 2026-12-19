@@ -138,12 +138,15 @@ void MurmurInstallSessionKeys(const uint8_t up[16], const uint8_t down[16])
     murmur_key_ready = true;
 }
 
+static bool murmur_last_ready; // MurmurSessionChanged()
+
 void MurmurInit(bool is_tx, MurmurSession::Random random, void *context)
 {
     // Called before radio callbacks can run. Reinitialization in native tests
     // models reboot; firmware never resets a live link from cleartext SYNC.
     if (murmur_link) murmur_link->~MurmurLink();
     murmur_is_tx = is_tx;
+    murmur_last_ready = false;
     MurmurInvalidateSession();
     murmur_link = new (murmur_link_storage) MurmurLink(is_tx, murmur_build_key,
         random, context, MurmurInstallSessionKeys, MurmurInvalidateSession);
@@ -163,6 +166,16 @@ void MurmurPoll(uint32_t now)
 bool ICACHE_RAM_ATTR MurmurSessionReady()
 {
     return murmur_link && murmur_link->ready();
+}
+
+// True once each time MurmurSessionReady() changes. Keying forces TLM 1:2, so the
+// TX announces the new ratio with sync spam instead of waiting for the next SYNC.
+bool MurmurSessionChanged()
+{
+    const bool ready = MurmurSessionReady();
+    if (ready == murmur_last_ready) return false;
+    murmur_last_ready = ready;
+    return true;
 }
 
 bool ICACHE_RAM_ATTR MurmurHasAuthenticatedData()
@@ -200,6 +213,21 @@ void MurmurResetCounter()
     // Keep cooperative search progress across repeated disconnect/SYNC resets.
     if (murmur_replay_state.initialized && murmur_acquire_scan_pos < (murmur_replay_state.highest >> 8))
         murmur_acquire_scan_pos = murmur_replay_state.highest >> 8;
+}
+
+// RX resync after a disconnect. Its slot timer stopped but the TX kept counting,
+// so move the expected epoch by the slots missed. Acquisition then starts near
+// the TX counter instead of scanning epoch by epoch (seconds after long losses).
+void MurmurResyncCounter(uint32_t missedSlots)
+{
+    {
+        MurmurLock lock;
+        if (murmur_key_ready) {
+            const int64_t ahead = ((int64_t)murmur_nonce_epoch << 8) + murmur_prev_nonce + missedSlots - OtaNonce + 128;
+            murmur_nonce_epoch = ahead < 0 ? 0 : (uint32_t)std::min<int64_t>(ahead >> 8, MURMUR_MAX_EPOCH);
+        }
+    }
+    MurmurResetCounter();
 }
 
 void ICACHE_RAM_ATTR MurmurTrackNonce()
