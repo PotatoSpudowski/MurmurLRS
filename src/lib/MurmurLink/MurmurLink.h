@@ -29,6 +29,9 @@ private:
     bool output_ = false;
     uint8_t outgoing_[50] = {}, incoming_[8][6] = {};
     uint8_t id_ = 0, cursor_ = 0, head_ = 0, count_ = 0, sparse_ = 0, idle_ = 0;
+    // TX: since the last publish or authenticated downlink, a whole REPLY arrived
+    // that no exchange of ours expects, after a second without authenticated downlink.
+    bool stray_ = false;
     uint32_t lastGood_ = 0, lastStart_ = 0;
     void publish(const uint8_t message[50]);
 };
