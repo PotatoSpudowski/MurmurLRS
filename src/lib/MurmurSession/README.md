@@ -78,18 +78,27 @@ of rweather's Arduino Crypto library; see [vendor/README.md](vendor/README.md).
 ## Framing and cost
 
 Each fragment is six bytes: four bits of transfer ID, four bits of fragment
-index (0..9), then five message bytes. Ten fragments carry a message, so the
-four-message handshake requires at least 40 radio packets, before retries and
-other RF traffic. This fits the six-byte standard payload and also fits the
-full-resolution payload without growing OTA packet sizes. The transfer ID wraps
-at 16; it is an assembly aid, not an authentication or replay mechanism.
+index, then five message bytes. The wire leaves out transcript bytes the
+receiver already holds: the zero RX challenge in HELLO, the TX's own challenge
+in REPLY, and both challenges in CONFIRM and READY. HELLO and REPLY take seven
+fragments (version, type, one 16-byte challenge, tag), CONFIRM and READY four
+(version, type, tag), so the four-message handshake requires at least 22 radio
+packets, before retries and other RF traffic. Fragment 0 carries the type,
+which sets the fragment count. Any other type is sent whole in ten fragments.
+This fits the six-byte standard payload and also fits the full-resolution
+payload without growing OTA packet sizes. The transfer ID wraps at 16; it is an
+assembly aid, not an authentication or replay mechanism.
 
 Assembly uses a fixed 50-byte buffer and bitmap. Out-of-order fragments are
 accepted, identical duplicates ignored, and conflicting duplicates discard the
 partial assembly. Retransmitting the same message retains its transfer ID and
 send position so repeated HELLOs cannot continually restart a pending response.
 Fragment assembly alone never authenticates a message; the caller must pass the
-complete result through `MurmurSession::receive()`.
+complete result through `MurmurSession::receiveFramed()`, which fills the
+omitted bytes from the receiver's own pending or completed challenges and then
+runs the same checks as `receive()`. The HMAC tag still covers all 34
+transcript bytes, so a filled-in challenge the sender did not use fails exactly
+as a wrong challenge on the wire would.
 
 There is no heap allocation. The tests bound a session object to less than 256
 bytes and a bidirectional frame object to less than 128 bytes. Cryptography runs
@@ -130,7 +139,7 @@ structural bounds, not measurements of device execution time.
   retains replay history. Outgoing counters never rewind, including multiple
   packets in a Gemini slot. Traffic stops and requests rekey before exhaustion.
 - RX marks a control connection established only after authenticated data, and
-  CRC-only SYNC/session fragments do not refresh its control-link timeout.
+  SYNC and session fragments do not refresh its control-link timeout.
   Installing a new session clears channel assembly to avoid mixing old channels.
 - Counter acquisition requires three distinct authenticated packets in the same
   or successive epochs, accommodating sparse telemetry. Each search revisits the

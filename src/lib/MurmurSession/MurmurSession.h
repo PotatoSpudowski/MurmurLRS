@@ -23,6 +23,9 @@ public:
     // Results are bit flags; reset data counters ONLY on Activated.
     uint8_t start(uint8_t out[MessageSize]);
     uint8_t receive(const uint8_t *message, size_t length, uint8_t out[MessageSize]);
+    // For a message from MurmurSessionFrames: fills the transcript bytes the
+    // wire omits (the receiver's own challenges) before the usual checks.
+    uint8_t receiveFramed(const uint8_t message[MessageSize], uint8_t out[MessageSize]);
     bool retry(uint8_t out[MessageSize]) const;
     bool getKeys(uint8_t uplink[16], uint8_t downlink[16]) const;
     bool active() const { return active_; }
@@ -50,14 +53,20 @@ class MurmurSessionFrames {
 public:
     static constexpr size_t FrameSize = 6;
     MurmurSessionFrames();
+    // The wire leaves out transcript bytes the receiver already holds: HELLO
+    // and REPLY take 7 fragments, CONFIRM and READY 4. pack() returns the
+    // fragment count; unpack() restores the 50-byte layout with those bytes zero.
+    static uint8_t pack(const uint8_t message[MurmurSession::MessageSize], uint8_t wire[50]);
+    static void unpack(const uint8_t wire[50], uint8_t message[MurmurSession::MessageSize]);
     void queue(const uint8_t message[MurmurSession::MessageSize]);
     bool next(uint8_t out[FrameSize]);
+    // Output is unpacked; pass it to MurmurSession::receiveFramed().
     bool receive(const uint8_t *frame, size_t length,
                  uint8_t out[MurmurSession::MessageSize]);
 private:
     uint8_t outgoing_[50], incoming_[50];
     uint16_t seen_;
-    uint8_t sendId_, receiveId_, cursor_;
+    uint8_t sendId_, receiveId_, cursor_, count_, pass_;
     bool haveOutgoing_, sending_, receiving_;
 };
 

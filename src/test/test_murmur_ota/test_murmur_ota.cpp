@@ -337,7 +337,7 @@ void test_handshake_through_production_ota_hooks()
                     TEST_ASSERT_EQUAL(PACKET_TYPE_SESSION,packet.std.type);
                     if (step%7 && frames.receive(reinterpret_cast<uint8_t *>(&packet)+1,6,message)) {
                         uint8_t reply[50];
-                        if (peer.receive(message,50,reply) & MurmurSession::Send) frames.queue(reply);
+                        if (peer.receiveFramed(message,reply) & MurmurSession::Send) frames.queue(reply);
                     }
                 }
                 uint8_t frame[6];
