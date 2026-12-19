@@ -202,6 +202,21 @@ void MurmurResetCounter()
         murmur_acquire_scan_pos = murmur_replay_state.highest >> 8;
 }
 
+// RX resync after a disconnect. Its slot timer stopped but the TX kept counting,
+// so move the expected epoch by the slots missed. Acquisition then starts near
+// the TX counter instead of scanning epoch by epoch (seconds after long losses).
+void MurmurResyncCounter(uint32_t missedSlots)
+{
+    {
+        MurmurLock lock;
+        if (murmur_key_ready) {
+            const int64_t ahead = ((int64_t)murmur_nonce_epoch << 8) + murmur_prev_nonce + missedSlots - OtaNonce + 128;
+            murmur_nonce_epoch = ahead < 0 ? 0 : (uint32_t)std::min<int64_t>(ahead >> 8, MURMUR_MAX_EPOCH);
+        }
+    }
+    MurmurResetCounter();
+}
+
 void ICACHE_RAM_ATTR MurmurTrackNonce()
 {
     MurmurLock lock;
