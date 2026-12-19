@@ -123,7 +123,7 @@ RC/data packet sizes and air rates stay unchanged; the authentication tag replac
   An optional stronger 32-bit tag mode is tracked in [#24](https://github.com/PotatoSpudowski/MurmurLRS/issues/24).
 - Phrase derivation is a fast hash, not password stretching. The ELRS UID also permits checking phrase guesses, so use a high-entropy, unique phrase. Disclosure of the UID alone no longer directly determines the key.
 - Session freshness depends on boot entropy. The firmware negotiates directional traffic keys before accepting application packets, preserves replay history through rate/connection changes, and suspends traffic for rekey before counter exhaustion. On-device entropy and restart behavior require hardware validation.
-- SYNC packets remain cleartext and use the stock CRC; they are not authenticated by the packet AEAD.
+- SYNC packets remain cleartext, but carry a tag keyed by the master key in place of the stock CRC, so producing an accepted SYNC requires the binding phrase. Like the data tags, the SYNC tag is 14 or 16 bits, so a random guess succeeds with probability 1/16,384 or 1/65,536. The tag is deterministic, so a verbatim replay of a genuine past SYNC is still accepted, as it was with the stock CRC.
 - No forward secrecy is implemented. The project does not claim resistance to physical key extraction, jamming, or all packet injection attacks.
 
 The [authenticated session protocol](src/lib/MurmurSession/README.md) is integrated into TX/RX through bounded radio mailboxes. It provides two-way challenge exchange, separate directional keys, retry-safe confirmation, and rekeying after a receiver reboot. Encrypted mode requires return traffic: telemetry Off/Disarmed-Off uses 1:16, very sparse ratios are capped, and RX Force Telemetry Off is ignored. The initial handshake suspends application traffic. Telemetry loss alone does not: the TX keeps sending RC, and after a receiver reboot it keeps the current keys until the receiver answers a new handshake.
@@ -143,7 +143,7 @@ cd src/lib/MurmurEncrypt
 make test
 ```
 
-The C suite contains 62 tests covering cipher vectors, packet authentication, replay checks, FHSSv2, acquisition, and simulated long-running sessions. The stock native PlatformIO suite contains 180 tests.
+The C suite contains 66 tests covering cipher vectors, packet authentication, SYNC frame authentication, replay checks, FHSSv2, acquisition, and simulated long-running sessions. The stock native PlatformIO suite contains 180 tests.
 
 `MURMUR_BINDING_PHRASE=ci-only-not-a-secret ../venv/bin/pio test -e native_murmur` (from `src/`) runs 57 tests exercising the production encrypted OTA hooks for both packet sizes, replay-resistant acquisition/relock, packet loss, tampering, nonce wrap, rate transitions, and late joins beyond epoch 255. It also tests session negotiation through the OTA hooks, independent reboots, entropy failure, counter exhaustion, bounded recovery mailboxes, and the Wi-Fi request guard. Adding `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` includes the diagnostic regression for 58 tests; both configurations run in CI. The 13 Python provisioning tests run with `python -m unittest discover -s src/python/tests -p test_murmur_key.py` from the repo root.
 

@@ -192,8 +192,10 @@ test fixtures, never deployment credentials.
 Native tests exercise the production OTA wrappers and recovery adapter; firmware
 builds check compilation and size. On-device entropy behavior, RF timing, packet
 loss, independent power cycles, and failsafe recovery still require measurements
-on the intended hardware. The short data tags, unauthenticated SYNC, denial of
-service exposure, and lack of forward secrecy remain protocol limitations.
+on the intended hardware. The short data tags, the equally short SYNC tag (a
+master-key tag in place of the stock CRC, which a verbatim replay of a genuine
+SYNC still passes), denial of service exposure, and lack of forward secrecy
+remain protocol limitations.
 
 ## Tests
 
