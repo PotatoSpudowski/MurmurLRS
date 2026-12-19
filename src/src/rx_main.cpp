@@ -858,6 +858,8 @@ void ICACHE_RAM_ATTR HWtimerCallbackTock()
 #if defined(MURMUR_ENCRYPT)
 static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResyncCounter()
 static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, rate a SYNC moved us to
+static uint8_t murmurSeenRate; // rate the locked-rate fallback last saw
+static uint32_t murmurAltSince; // when the locked receiver last changed rate
 
 // Authenticated packets in the last half second, decrypted at OtaNonce itself, prove
 // our nonce and FHSS position. The TX's current SYNC always agrees with them, so one
@@ -945,7 +947,7 @@ void GotConnection(unsigned long now)
 
     LockRFmode = firmwareOptions.lock_on_first_connection;
 #if defined(MURMUR_ENCRYPT)
-    murmurLockedRate = murmurAltRate = ExpressLRS_currAirRate_Modparams->index;
+    murmurLockedRate = murmurAltRate = murmurSeenRate = ExpressLRS_currAirRate_Modparams->index;
 #endif
 
     setConnectionState(connected); //we got a packet, therefore no lost connection
@@ -1789,16 +1791,20 @@ static void cycleRfMode(unsigned long now)
     if (LockRFmode && connectionState == disconnected)
     {
         const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
-        if (rate != murmurLockedRate && rate != murmurAltRate)
+        // Its own timer, restarted on every rate change: tentative connections and
+        // aborted syncs restart RFmodeLastCycled, so that one could never run out.
+        if (rate != murmurSeenRate)
         {
-            murmurAltRate = rate; // just moved: give the new rate a full period
-            RFmodeLastCycled = now;
+            murmurSeenRate = rate; // just moved: give this rate a full period
+            murmurAltSince = now;
+            if (rate != murmurLockedRate) murmurAltRate = rate;
         }
-        else if (murmurAltRate != murmurLockedRate && now - RFmodeLastCycled > 4 * cycleInterval)
+        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > 4 * cycleInterval)
         {
-            RFmodeLastCycled = now;
+            murmurSeenRate = rate == murmurLockedRate ? murmurAltRate : murmurLockedRate;
+            murmurAltSince = now;
             LastSyncPacket = now;
-            SetRFLinkRate(rate == murmurLockedRate ? murmurAltRate : murmurLockedRate, false);
+            SetRFLinkRate(murmurSeenRate, false);
             LQCalc.reset100();
             LQCalcDVDA.reset100();
             Radio.RXnb();
