@@ -38,7 +38,8 @@ bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6])
     MurmurLock lock;
     // While carrying valid traffic, a replayed HELLO must not monopolize TLM.
     if (!output_ || (healthy_ && outgoing_[1] == 2 && (++sparse_ & 15))) return false;
-    // While probing, HELLO takes every other slot so RC keeps flowing on the current keys.
+    // While probing, HELLO takes every other uplink slot so RC keeps flowing on the
+    // current keys. The TLM 1:2 boost also halves uplink, so RC gets about a quarter.
     if (probing_ && outgoing_[1] == 1 && (++sparse_ & 1)) return false;
     // Rotate the first fragment on each pass. A periodic RF loss or slow main
     // loop must not discard the same fragment forever on every retransmission.
@@ -131,6 +132,8 @@ void MurmurLink::poll(uint32_t now)
         --count_;
     }
     if (!assembler_.receive(frame, 6, message)) return;
+    // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
+    { MurmurLock lock; if (tx_ && ready_ && !probing_) return; }
     const uint8_t result = session_.receive(message, sizeof(message), out);
     if (result & MurmurSession::Activated) {
         uint8_t up[16], down[16];

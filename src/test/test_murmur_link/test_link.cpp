@@ -145,12 +145,37 @@ void test_forged_idle_envelopes_cannot_drop_keys() {
         p.step(false,true,false);
         TEST_ASSERT_TRUE(txKeyed);
     }
-    TEST_ASSERT_GREATER_THAN(1400,p.rcSlots); // at least every other slot
+    TEST_ASSERT_GREATER_THAN(1400,p.rcSlots); // every other uplink slot (no TLM slots here)
     TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
     for (unsigned i=0;i<1000;++i) p.step();
     TEST_ASSERT_TRUE(p.tx->ready());
     TEST_ASSERT_TRUE(txKeyed && rxKeyed && !memcmp(txUp,rxUp,16));
     TEST_ASSERT_EQUAL(invalidations,txInvalidations);
+}
+// A REPLY that arrives after authenticated downlink cancelled the probe is
+// stale. It must not start CONFIRM on every slot and stop RC with no retry.
+void test_late_reply_after_cancelled_probe_keeps_rc() {
+    Pair p; p.connect();
+    uint8_t old[16]; memcpy(old,txUp,16);
+    const uint8_t idle[6] = {15};
+    for (unsigned i=0;i<150;++i) { p.tx->receive(idle); p.step(false,true,false); }
+    TEST_ASSERT_FALSE(p.tx->ready()); // probing on the current keys
+    // The RX answers the HELLO; its REPLY is held back by the jammed downlink.
+    uint8_t reply[40][6]; unsigned n = 0;
+    for (unsigned i=0;n<40 && i<2000;++i, p.time += 10) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) p.rx->receive(f);
+        if (p.rx->takeFrame(f)) memcpy(reply[n++], f, 6);
+    }
+    TEST_ASSERT_EQUAL(40,n);
+    p.tx->authenticated(); p.tx->poll(p.time += 10); // cancels the probe
+    TEST_ASSERT_TRUE(p.tx->ready());
+    for (unsigned i=0;i<n;++i) { p.tx->receive(reply[i]); p.tx->poll(p.time += 10); }
+    unsigned rc = 0;
+    for (unsigned i=0;i<100;++i) { uint8_t f[6]; p.tx->poll(p.time += 10); if (!p.tx->takeFrame(f)) ++rc; }
+    TEST_ASSERT_EQUAL(100,rc);
+    TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
 }
 void test_overflow_and_malformed_frames_are_bounded() {
     Pair p;
@@ -219,6 +244,7 @@ int main() {
     RUN_TEST(test_rx_reboot_rekeys_within_seconds);
     RUN_TEST(test_idle_envelopes_ignored_while_downlink_authenticates);
     RUN_TEST(test_forged_idle_envelopes_cannot_drop_keys);
+    RUN_TEST(test_late_reply_after_cancelled_probe_keeps_rc);
     RUN_TEST(test_overflow_and_malformed_frames_are_bounded);
     RUN_TEST(test_counter_exhaustion_requests_fresh_session);
     RUN_TEST(test_millis_wrap_does_not_break_establishment_or_liveness);
