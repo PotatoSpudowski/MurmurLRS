@@ -197,7 +197,7 @@ void ICACHE_RAM_ATTR ProcessOtaDataDl(uint8_t pi1, uint8_t pi2, uint8_t *data1, 
 
   // Gemini downlink data transfer uses both radios to double to downlink data instead of being redundant copies
   // Build the "span" buffer from the two downlink packet buffers as the two halves come in
-  if (inGeminiMode())
+  if (inGeminiMode() && OTA_GEMINI_SPLIT_DL)
   {
       if (Radio.GetProcessingPacketRadio() == SX12XX_Radio_1)
       {
@@ -246,6 +246,12 @@ static bool ICACHE_RAM_ATTR ProcessDownlinkPacket(SX12xxDriverCommon::rx_status 
 
   OTA_Packet_s * const otaPktPtr = (OTA_Packet_s * const)Radio.RXdataBuffer;
   OTA_Packet_s * const otaPktPtrSecond = (OTA_Packet_s * const)Radio.RXdataBufferSecond;
+#if !OTA_GEMINI_SPLIT_DL
+  // Validation decrypts in place, so keep the wire bytes to recognise the second radio's copy.
+  const size_t pktSize = OtaIsFullRes ? OTA8_PACKET_SIZE : OTA4_PACKET_SIZE;
+  WORD_ALIGNED_ATTR uint8_t wire[OTA8_PACKET_SIZE];
+  memcpy(wire, otaPktPtr, pktSize);
+#endif
 
   if (!OtaValidatePacketCrc(otaPktPtr))
   {
@@ -262,7 +268,14 @@ static bool ICACHE_RAM_ATTR ProcessDownlinkPacket(SX12xxDriverCommon::rx_status 
   Radio.CheckForSecondPacket();
   if (Radio.hasSecondRadioGotData)
   {
-    if (!OtaValidatePacketCrc(otaPktPtrSecond))
+#if !OTA_GEMINI_SPLIT_DL
+    // Both radios carry the same encrypted packet. The copy fails the replay check
+    // because its counter is already used, but it still counts for link stats.
+    const bool sameCopy = memcmp(otaPktPtrSecond, wire, pktSize) == 0;
+#else
+    const bool sameCopy = false;
+#endif
+    if (!sameCopy && !OtaValidatePacketCrc(otaPktPtrSecond))
     {
       Radio.hasSecondRadioGotData = false;
     }

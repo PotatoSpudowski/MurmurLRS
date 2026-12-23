@@ -470,7 +470,7 @@ void ICACHE_RAM_ATTR LinkStatsToOta(OTA_LinkStats_s * const ls)
 #define GenerateOtaDataDl(ota, member, ls)  {\
    const size_t dataLen = sizeof(otaPkt.ota.member.payload); \
    otaPkt.ota.data_dl.stubbornAck = DataUlReceiver.GetCurrentConfirm(); \
-   if (geminiMode) \
+   if (geminiMode && OTA_GEMINI_SPLIT_DL) \
     { \
         sendGeminiBuffer = true; \
         WORD_ALIGNED_ATTR uint8_t geminiSpanBuffer[2 * dataLen] = {0}; \

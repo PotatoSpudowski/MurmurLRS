@@ -239,6 +239,11 @@ bool MurmurSessionReady();
 bool MurmurSessionChanged();
 bool MurmurHasAuthenticatedData();
 bool MurmurPrepareSessionPacket(OTA_Packet_s *packet);
+// Gemini telemetry: one encrypted packet on both radios. Two different packets
+// per slot need two counters, which pushes the RX ahead faster than the TX follows.
+#define OTA_GEMINI_SPLIT_DL 0
+#else
+#define OTA_GEMINI_SPLIT_DL 1
 #endif
 
 #endif // H_OTA
