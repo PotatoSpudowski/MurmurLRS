@@ -212,6 +212,15 @@ void MurmurLink::poll(uint32_t now)
             stray_ = true;
         }
     }
+    // The RX answered our HELLO, perhaps late: after a TX reboot at 25Hz the RX
+    // needs seconds to resync before it hears anything. Do not let the 10 s retry
+    // drop the exchange just before READY. Only the first REPLY to the HELLO moves
+    // the retry (a repeat finds CONFIRM already out), so repeats cannot hold it off.
+    if (tx_ && (result & MurmurSession::Send) && out[1] == 3) { // 3: CONFIRM
+        MurmurLock lock;
+        if (!(output_ && outgoing_[1] == 3) && now - lastStart_ > 10000 - kConfirmWindow)
+            lastStart_ = now - (10000 - kConfirmWindow);
+    }
     apply(result, out, now);
 }
 

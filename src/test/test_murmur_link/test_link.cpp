@@ -562,6 +562,33 @@ void test_good_downlink_during_pair_wait_ends_probe() {
     TEST_ASSERT_EQUAL(invalidations,txInvalidations);
 }
 
+// After a TX reboot at a slow rate, the RX hears the first HELLO only seconds later
+// (it resyncs first), so its REPLY can come just before the TX's 10 s retry. The TX
+// must finish that exchange rather than drop it just before READY arrives.
+static unsigned lateReplyFinishesAt(unsigned *rxInstallsOut) {
+    Pair p;
+    for (; !(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16)); p.time += 10) {
+        TEST_ASSERT_LESS_THAN(30000,p.time);
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.time < 8700) { p.tx->takeFrame(f); continue; } // the RX cannot hear the TX yet
+        if (p.time % 50) continue; // then one frame each way per 50 ms
+        if (p.tx->takeFrame(f)) p.rx->receive(f);
+        const bool rxSends = p.rx->takeFrame(f);
+        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        p.tx->receive(f);
+    }
+    *rxInstallsOut = rxInstalls;
+    return p.time;
+}
+void test_late_reply_finishes_before_retry() {
+    unsigned installs = 0;
+    const unsigned done = lateReplyFinishesAt(&installs);
+    TEST_ASSERT_LESS_THAN(10600,done); // READY came at about 10.15 s
+    TEST_ASSERT_EQUAL(1,installs); // one exchange: the TX did not start over
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+
 #if defined(MURMUR_SESSION_STANDALONE)
 extern "C" void setUp() {}
 extern "C" void tearDown() {}
@@ -595,5 +622,6 @@ int main() {
     RUN_TEST(test_sliced_key_exchange_pairs_and_rekeys);
     RUN_TEST(test_restarted_probe_stops_sending_dropped_exchange);
     RUN_TEST(test_good_downlink_during_pair_wait_ends_probe);
+    RUN_TEST(test_late_reply_finishes_before_retry);
     return UNITY_END();
 }

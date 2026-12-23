@@ -48,6 +48,9 @@ private:
     // when no message of ours came between them. Twice the idle run, because our own
     // messages may be arriving in pieces meanwhile.
     static constexpr uint8_t kLostStrayRun = 32;
+    // TX: time CONFIRM and READY get before the 10 s retry once the RX answers a
+    // HELLO, however long the HELLO took. Both cross several times in 3 s at 25Hz.
+    static constexpr uint32_t kConfirmWindow = 3000;
     uint32_t lastGood_ = 0, lastStart_ = 0;
     // TX: a probe is due but its key pair is still being computed. It stays due,
     // and the exchange the probe replaces is no longer sent.
