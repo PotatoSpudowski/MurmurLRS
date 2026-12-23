@@ -110,14 +110,19 @@ void MurmurLink::poll(uint32_t now)
         idle = idle_;
         stray = stray_;
         healthy_ = ready_ && now - lastGood_ < 1000;
-        // Authenticated downlink before any REPLY proves the RX still has keys.
-        if (probing_ && healthy_ && outgoing_[1] == 1) probing_ = output_ = false;
+        // Authenticated downlink before any REPLY proves the RX still has keys. So does
+        // authenticated downlink when the 10 s retry is due after CONFIRM: the RX is
+        // not finishing that exchange.
+        if (probing_ && healthy_ && (outgoing_[1] == 1 || now - lastStart_ >= 10000))
+            probing_ = output_ = false;
         probing = probing_;
         // Only idle envelopes after our CONFIRM: the RX lost the handshake (rebooted)
         // and can never answer it. Start over now instead of after the 10 s retry.
         // A live RX repeats REPLY or READY, which resets the run, so idle envelopes
-        // heard between its frames do not restart the handshake.
-        lost = tx_ && output_ && outgoing_[1] == 3 && idleRun_ >= kLostIdleRun; // 3: CONFIRM
+        // heard between its frames do not restart the handshake. The same goes for
+        // whole messages of another exchange: the RX has moved on from ours.
+        lost = tx_ && output_ && outgoing_[1] == 3 && // 3: CONFIRM
+               (idleRun_ >= kLostIdleRun || strayRun_ >= kLostStrayRun);
     }
     uint8_t out[50];
     // Telemetry loss alone keeps the session, like stock ELRS keeps sending RC.
@@ -161,19 +166,38 @@ void MurmurLink::poll(uint32_t now)
     if (!assembler_.receive(frame, 6, message)) return;
     // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
     // A REPLY without authenticated downlink for a second: the RX may have rebooted
-    // into an exchange we are not part of, even one for our own cancelled HELLO. Note
-    // it, so the next poll starts a fresh probe. (A rebooted RX sends idle envelopes
-    // or REPLY; READY needs our CONFIRM.) A needless probe keeps the keys and RC.
+    // into an exchange we are not part of, even one for our own cancelled HELLO. A
+    // READY then, other than the current session's (which the RX repeats until it
+    // hears valid uplink): the RX finished an exchange we dropped, on other keys. Note
+    // it, so the next poll starts a fresh probe. A needless probe keeps the keys and RC.
+    bool keyed, quiet;
     {
         MurmurLock lock;
-        if (tx_ && ready_ && !probing_) {
-            if (message[1] == 2 && !goodData_ && now - lastGood_ >= 1000) stray_ = true; // 2: REPLY
-            return;
+        keyed = tx_ && ready_ && !probing_;
+        quiet = !goodData_ && now - lastGood_ >= 1000;
+    }
+    if (keyed) {
+        // 2: REPLY, 4: READY. Checking a READY takes an HMAC, so not under the lock.
+        if (quiet && (message[1] == 2 || (message[1] == 4 && !session_.isCurrentReady(message)))) {
+            MurmurLock lock;
+            if (!goodData_) stray_ = true;
         }
+        return;
     }
     session_.tick(now);
     const uint8_t result = session_.receiveFramed(message, out);
-    if (result != MurmurSession::Ignored) assembler_.used();
+    if (result != MurmurSession::Ignored) {
+        assembler_.used();
+        strayRun_ = 0;
+    } else if (tx_) {
+        // After our CONFIRM, a message of another exchange (see lost, above). It also
+        // makes a probe due again, as an idle envelope does.
+        MurmurLock lock;
+        if (outgoing_[1] == 3) { // 3: CONFIRM
+            if (strayRun_ < kLostStrayRun) strayRun_ += MurmurSessionFrames::fragments(message[1]);
+            stray_ = true;
+        }
+    }
     if (result & MurmurSession::Activated) {
         uint8_t up[16], down[16];
         session_.getKeys(up, down);

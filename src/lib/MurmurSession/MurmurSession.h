@@ -32,6 +32,9 @@ public:
     void tick(uint32_t now) { now_ = now; }
     bool getKeys(uint8_t uplink[16], uint8_t downlink[16]) const;
     bool active() const { return active_; }
+    // Whether a READY from MurmurSessionFrames is the active session's. Any other
+    // READY comes from an exchange this side dropped.
+    bool isCurrentReady(const uint8_t message[MessageSize]) const;
 
 private:
     enum Phase : uint8_t { Idle, HelloSent, ReplySent, ConfirmSent, Established };
@@ -70,6 +73,7 @@ public:
     // fragment count; unpack() restores the 50-byte layout with those bytes zero.
     static uint8_t pack(const uint8_t message[MurmurSession::MessageSize], uint8_t wire[50]);
     static void unpack(const uint8_t wire[50], uint8_t message[MurmurSession::MessageSize]);
+    static uint8_t fragments(uint8_t type); // of a message of this type on the wire
     void queue(const uint8_t message[MurmurSession::MessageSize]);
     bool next(uint8_t out[FrameSize]);
     // Output is unpacked; pass it to MurmurSession::receiveFramed().

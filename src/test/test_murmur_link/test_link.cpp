@@ -230,6 +230,65 @@ void test_rx_reboot_during_handshake_restarts_at_once() {
         }
     }
 }
+// The TX probes without downlink, the RX answers, and the TX sends CONFIRM. None of
+// its fragments reaches the RX; they are returned.
+static void probeUntilConfirm(Pair &p, uint8_t confirm[4][6]) {
+    const uint8_t idle[6] = {15};
+    for (unsigned i=0;i<150 && p.tx->ready();++i) { p.tx->receive(idle); p.step(false,true,false); }
+    TEST_ASSERT_FALSE(p.tx->ready());
+    unsigned got = 0; // a bit per fragment
+    for (unsigned i=0; got != 15 && i<2000; ++i, p.time += 10) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) {
+            if (got || ((f[0] & 15) == 0 && f[2] == 3)) { // from the first CONFIRM fragment on
+                TEST_ASSERT_LESS_THAN(4,f[0] & 15);
+                memcpy(confirm[f[0] & 15],f,6);
+                got |= 1 << (f[0] & 15);
+            } else p.rx->receive(f);
+        }
+        if (p.rx->takeFrame(f)) p.tx->receive(f);
+    }
+    TEST_ASSERT_EQUAL(15,got);
+}
+// The RX no longer takes the CONFIRM, but it still has its keys and sends valid
+// downlink. The probe must end, and RC must get every uplink slot again.
+void test_unanswered_confirm_ends_with_good_downlink() {
+    Pair p; p.connect();
+    uint8_t old[16]; memcpy(old,txUp,16);
+    uint8_t confirm[4][6]; probeUntilConfirm(p,confirm);
+    unsigned steps = 0;
+    while (!p.tx->ready()) {
+        uint8_t f[6];
+        p.tx->authenticated(); p.tx->poll(p.time += 10); p.tx->takeFrame(f);
+        TEST_ASSERT_LESS_THAN(1100,++steps); // the 10 s retry
+    }
+    p.rcSlots = 0;
+    for (unsigned i=0;i<100;++i) p.step();
+    TEST_ASSERT_EQUAL(100,p.rcSlots);
+    TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
+}
+// The TX dropped an exchange it had confirmed and, with valid downlink again, went back
+// to its keys. If that CONFIRM reaches the RX late, the RX switches to keys the TX does
+// not have and repeats READY. The TX must start a new probe and rekey.
+void test_late_confirm_of_dropped_exchange_rekeys() {
+    Pair p; p.connect();
+    uint8_t confirm[4][6]; probeUntilConfirm(p,confirm);
+    const uint8_t idle[6] = {15};
+    for (unsigned i=0;i<20;++i) { uint8_t f[6]; p.tx->receive(idle); p.tx->poll(p.time += 10); p.tx->takeFrame(f); }
+    p.tx->authenticated(); p.tx->poll(p.time += 10);
+    TEST_ASSERT_TRUE(p.tx->ready());
+    for (unsigned i=0;i<100;++i) p.step();
+    TEST_ASSERT_EQUAL_MEMORY(txUp,rxUp,16);
+    for (unsigned i=0;i<4;++i) p.rx->receive(confirm[i]);
+    for (unsigned i=0;i<4;++i) p.rx->poll(p.time);
+    TEST_ASSERT_NOT_EQUAL(0,memcmp(txUp,rxUp,16));
+    unsigned steps = 0;
+    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+        p.step();
+        TEST_ASSERT_LESS_THAN(500,++steps); // 5 s
+    }
+}
 // Right after an RX reboot, an old HELLO from an earlier session reaches the RX
 // before any of its idle envelopes reach the TX. The RX then repeats its REPLY and
 // sends no idle envelopes; the TX must still start a probe and rekey.
@@ -250,6 +309,33 @@ void test_rx_answering_old_hello_after_reboot_still_rekeys() {
         TEST_ASSERT_LESS_THAN(500,++steps); // 5 s
     }
     TEST_ASSERT_NOT_EQUAL(0,memcmp(prev,txUp,16));
+}
+// The same after the TX sent CONFIRM, with and without current keys on the TX: the RX
+// reboots and answers an old HELLO, or even finishes that other exchange. It repeats
+// that REPLY or READY and sends no idle envelopes. The TX must start over at once, not
+// after the 10 s retry or never.
+void test_rx_in_another_exchange_after_confirm_restarts_at_once() {
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool keyed = mode & 1, finish = mode & 2;
+        Random c{300};
+        MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
+        Pair p;
+        if (keyed) { p.connect(); p.bootRx(); }
+        rebootRxDuringConfirm(p);
+        bool answered = false;
+        for (unsigned i=0; !(finish ? p.rx->ready() : answered); ++i) {
+            TEST_ASSERT_LESS_THAN(200,i);
+            uint8_t f[6];
+            old.poll(0); p.rx->poll(p.time);
+            if (old.takeFrame(f)) p.rx->receive(f);
+            if (p.rx->takeFrame(f)) { answered = true; old.receive(f); }
+        }
+        unsigned steps = 0;
+        while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+            p.step();
+            TEST_ASSERT_LESS_THAN(300,++steps); // 3 s
+        }
+    }
 }
 // A live RX repeating READY until it hears valid uplink is not a stray exchange:
 // with no authenticated downlink for seconds, the TX must not probe.
@@ -300,6 +386,29 @@ void test_forged_idle_between_live_frames_does_not_restart() {
     const unsigned cleanInvalidations = txInvalidations;
     TEST_ASSERT_EQUAL(clean,establishSteps(true));
     TEST_ASSERT_EQUAL(cleanInvalidations,txInvalidations);
+}
+// Nor may whole messages of other exchanges between a live RX's frames: each message
+// of our own exchange resets that run too.
+void test_foreign_messages_between_live_frames_do_not_restart() {
+    Pair p;
+    bool confirming = false;
+    for (unsigned i=0;i<600;++i, p.time += 10) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) {
+            if ((f[0] & 15) == 0) {
+                if (confirming) TEST_ASSERT_EQUAL(3,f[2]); // no new HELLO
+                confirming = f[2] == 3;
+            }
+            if (!confirming) p.rx->receive(f); // no CONFIRM arrives: the RX repeats REPLY
+        }
+        if (!p.rx->takeFrame(f)) continue;
+        p.tx->receive(f);
+        // One fragment of a READY without a valid tag, under another ID than the RX's.
+        const uint8_t ready[6] = {uint8_t(((f[0] & 0xF0) ^ 0x80) | (i & 3)),0,uint8_t(i & 3 ? 0 : 4)};
+        p.tx->receive(ready); p.tx->poll(p.time);
+    }
+    TEST_ASSERT_TRUE(confirming);
 }
 void test_overflow_and_malformed_frames_are_bounded() {
     Pair p;
@@ -371,10 +480,14 @@ int main() {
     RUN_TEST(test_late_reply_after_cancelled_probe_keeps_rc);
     RUN_TEST(test_rebooted_rx_answering_cancelled_probe_rekeys);
     RUN_TEST(test_rx_reboot_during_handshake_restarts_at_once);
+    RUN_TEST(test_unanswered_confirm_ends_with_good_downlink);
+    RUN_TEST(test_late_confirm_of_dropped_exchange_rekeys);
     RUN_TEST(test_rx_answering_old_hello_after_reboot_still_rekeys);
+    RUN_TEST(test_rx_in_another_exchange_after_confirm_restarts_at_once);
     RUN_TEST(test_ready_repeats_without_downlink_do_not_probe);
     RUN_TEST(test_stray_reply_is_forgotten_after_good_downlink);
     RUN_TEST(test_forged_idle_between_live_frames_does_not_restart);
+    RUN_TEST(test_foreign_messages_between_live_frames_do_not_restart);
     RUN_TEST(test_overflow_and_malformed_frames_are_bounded);
     RUN_TEST(test_counter_exhaustion_requests_fresh_session);
     RUN_TEST(test_millis_wrap_does_not_break_establishment_or_liveness);

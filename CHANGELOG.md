@@ -4,6 +4,8 @@ All notable changes to MurmurLRS are documented here.
 
 ## Unreleased
 
+- Fix handshake states in which the transmitter could wait without limit for a receiver that was already in another key exchange. It now starts a new handshake.
+
 ## v0.11.0 (2026-12-23)
 
 **Upgrade the transmitter and receiver together.** The SYNC and handshake formats changed. Both endpoints must use v0.11.0, the same private binding phrase and compatible RF settings. Use the bundled Lua script.
