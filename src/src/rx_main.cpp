@@ -875,6 +875,18 @@ static bool ICACHE_RAM_ATTR murmurLinkProven(uint32_t now)
 {
     return connectionState != disconnected && MurmurNonceAligned() && now - LastValidPacket < 500;
 }
+
+// Stop the slot timer just after a tock(), when no packet is about to end. A tock() that sends
+// telemetry can take longer than 250us itself, so don't wait past the next one.
+static void murmurStopTimer()
+{
+    const uint32_t lastTock = PFDloop.getIntEventTime();
+    if (hwTimer::running)
+    {
+        while(micros() - lastTock > 250 && PFDloop.getIntEventTime() == lastTock);
+        hwTimer::stop();
+    }
+}
 #endif
 
 void LostConnection(bool resumeRx)
@@ -882,6 +894,10 @@ void LostConnection(bool resumeRx)
     DBGLN("lost conn fc=%d fo=%d", FreqCorrection, hwTimer::getFreqOffset());
 
 #if defined(MURMUR_ENCRYPT)
+    // Do this while still connected. Once disconnected, a SYNC that arrives before the next tock()
+    // would start a new connection, which the rest of this function then cuts short.
+    if (!InBindingMode)
+        murmurStopTimer();
     extern void MurmurResetCounter();
     MurmurResetCounter();
     if (connectionState != disconnected) murmurLostMillis = millis();
@@ -2125,10 +2141,63 @@ static void updateSwitchMode()
     SwitchModePending = 0;
 }
 
+#if defined(MURMUR_ENCRYPT)
+// The first SYNC of a connection changes settings: the start rate, the power on counter. The
+// timer and the radio have to stop for the 5 to 100 ms it takes to save them. Dropping the
+// connection as well would cost 1 to 3 s more, until the next SYNC. The TX keeps sending, so
+// count the slots that pass and carry on at its next hop. No control is lost, because it only
+// starts once we are connected. Returns false if the connection has to be dropped after all.
+static bool murmurSaveTentative()
+{
+    const expresslrs_mod_settings_s * const rate = ExpressLRS_currAirRate_Modparams;
+    if (connectionState != tentative || !hwTimer::running || rate->index != ExpressLRS_nextAirRateIndex)
+        return false;
+
+    murmurStopTimer();
+    Radio.SetTxIdleMode();
+
+    const uint32_t changes = config.Commit();
+    devicesTriggerEvent(changes);
+    LbtEnableIfRequired();
+
+    // Do what the missed tocks would have done, up to the next one that hops. That one is
+    // left to the timer, because HandleFHSS() then also sets the channel.
+    extern void MurmurTrackNonce();
+    uint32_t nextTock = PFDloop.getIntEventTime() + rate->interval;
+    while ((int32_t)(nextTock - micros()) < 500 || (uint8_t)(OtaNonce + 1) % rate->FHSShopInterval != 0)
+    {
+        OtaNonce++;
+        MurmurTrackNonce();
+        if (OtaNonce % rate->FHSShopInterval == 0)
+            FHSSgetNextFreq();
+        nextTock += rate->interval;
+    }
+    while ((int32_t)(nextTock - micros()) > 100);
+
+    // WiFi runs in its own task and may have stopped the radio by now
+    if (connectionState != tentative)
+        return true;
+    // These restart the serial port or need a new SYNC
+    if (changes & (EVENT_CONFIG_SERIAL_CHANGE | EVENT_CONFIG_PWM_CHANGE | EVENT_CONFIG_UID_CHANGED))
+        return false;
+
+    alreadyTLMresp = false;
+    PFDloop.reset();
+    Radio.RXnb();
+    while ((int32_t)(nextTock - micros()) > 0);
+    hwTimer::resume(); // will throw that tock immediately
+    return true;
+}
+#endif
+
 static void CheckConfigChangePending()
 {
     if (config.IsModified() && !InBindingMode && connectionState < NO_CONFIG_SAVE_STATES)
     {
+#if defined(MURMUR_ENCRYPT)
+        if (murmurSaveTentative())
+            return;
+#endif
         LostConnection(false);
         uint32_t changes = config.Commit();
         devicesTriggerEvent(changes);
@@ -2285,6 +2354,11 @@ void loop()
 
     CheckConfigChangePending();
     executeDeferredFunction(micros());
+#if defined(MURMUR_ENCRYPT)
+    // A SYNC sets its times from the radio's interrupt, and saving settings takes a while. A clock
+    // older than theirs would look like a timeout below and end the new connection.
+    now = millis();
+#endif
 
     if (connectionState > MODE_STATES)
     {
