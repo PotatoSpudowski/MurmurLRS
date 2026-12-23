@@ -22,6 +22,15 @@ bool zero(const uint8_t *p, size_t length)
     return value == 0;
 }
 
+void swap32(uint8_t a[32], uint8_t b[32])
+{
+    for (size_t i = 0; i < 32; ++i) {
+        const uint8_t t = a[i];
+        a[i] = b[i];
+        b[i] = t;
+    }
+}
+
 void tag(const uint8_t key[16], const uint8_t message[34], uint8_t out[16])
 {
     SHA256 hash;
@@ -55,13 +64,14 @@ void murmur_hkdf_sha256_32(const uint8_t *salt, size_t saltLength,
 }
 
 MurmurSession::MurmurSession(bool isTx, const uint8_t master[16], Random random, void *context)
-    : isTx_(isTx), active_(false), haveNonce_(false), phase_(Idle),
+    : isTx_(isTx), active_(false), haveNonce_(false), haveSpare_(false), phase_(Idle),
       random_(random), randomContext_(context)
 {
     memcpy(master_, master, 16);
     memset(lastNonce_, 0, sizeof(lastNonce_));
     memset(pending_, 0, sizeof(pending_));
     memset(completed_, 0, sizeof(completed_));
+    memset(spare_, 0, sizeof(spare_));
     memset(uplink_, 0, sizeof(uplink_));
     memset(downlink_, 0, sizeof(downlink_));
 }
@@ -69,7 +79,7 @@ MurmurSession::MurmurSession(bool isTx, const uint8_t master[16], Random random,
 MurmurSession::~MurmurSession()
 {
     clean(master_); clean(lastNonce_); clean(pending_); clean(completed_);
-    clean(uplink_); clean(downlink_);
+    clean(spare_); clean(uplink_); clean(downlink_);
 }
 
 bool MurmurSession::fresh(uint8_t out[16])
@@ -127,6 +137,7 @@ void MurmurSession::activate()
     memcpy(completed_, pending_, 32);
     active_ = true;
     phase_ = Established;
+    haveSpare_ = false;
 }
 
 bool MurmurSession::getKeys(uint8_t uplink[16], uint8_t downlink[16]) const
@@ -158,8 +169,25 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
             message(Reply, pending_, out);
             return Send;
         }
+        // An older HELLO arriving between the TX's retransmissions must not cost the
+        // exchange it displaces: keep that one, answer it again with the same
+        // challenge when its HELLO returns, and let its CONFIRM still complete it.
+        if (phase_ == ReplySent && spareFresh() && equal(transcript, spare_, 16)) {
+            swap32(pending_, spare_);
+            const uint32_t at = pendingAt_;
+            pendingAt_ = spareAt_;
+            spareAt_ = at;
+            message(Reply, pending_, out);
+            return Send;
+        }
         uint8_t nonce[16];
         if (!fresh(nonce)) return EntropyFailed;
+        if (phase_ == ReplySent) {
+            memcpy(spare_, pending_, 32);
+            spareAt_ = pendingAt_;
+            haveSpare_ = true;
+        }
+        pendingAt_ = now_;
         memcpy(pending_, transcript, 16);
         memcpy(pending_ + 16, nonce, 16);
         clean(nonce);
@@ -188,6 +216,7 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
             message(Ready, completed_, out);
             return Send;
         }
+        if (phase_ == ReplySent && spareFresh() && equal(transcript, spare_, 32)) swap32(pending_, spare_);
         if (phase_ != ReplySent || !equal(transcript, pending_, 32)) return Ignored;
         activate();
         message(Ready, completed_, out);
@@ -217,6 +246,11 @@ uint8_t MurmurSession::receiveFramed(const uint8_t in[MessageSize], uint8_t out[
         // A repeated CONFIRM for the active session re-sends READY.
         if (result == Ignored && active_ && !equal(pending_, completed_, 32)) {
             memcpy(full + 2, completed_, 32);
+            result = receive(full, MessageSize, out);
+        }
+        // A CONFIRM for the exchange an old HELLO displaced.
+        if (result == Ignored && !isTx_ && spareFresh() && in[1] == Confirm) {
+            memcpy(full + 2, spare_, 32);
             result = receive(full, MessageSize, out);
         }
     } else {
@@ -265,11 +299,11 @@ static uint8_t fragments(uint8_t type)
 }
 
 MurmurSessionFrames::MurmurSessionFrames()
-    : seen_(0), sendId_(0), receiveId_(0), cursor_(0), count_(10), pass_(0),
-      haveOutgoing_(false), sending_(false), receiving_(false)
+    : sendId_(0), cursor_(0), count_(10), pass_(0),
+      haveOutgoing_(false), sending_(false)
 {
     memset(outgoing_, 0, sizeof(outgoing_));
-    memset(incoming_, 0, sizeof(incoming_));
+    memset(slots_, 0, sizeof(slots_));
 }
 
 void MurmurSessionFrames::queue(const uint8_t message[MurmurSession::MessageSize])
@@ -309,26 +343,70 @@ bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
     const uint8_t id = frame[0] >> 4;
     const uint8_t index = frame[0] & 15;
     if (index >= 10) return false;
-    if (!receiving_ || receiveId_ != id) {
-        seen_ = 0;
-        receiveId_ = id;
-        receiving_ = true;
-    }
+    // Frames of other messages (stale ones, or noise that passed the CRC) must not
+    // wipe the one in progress. Assemble two at once, each holding up to kVotes votes.
+    // A frame for a third ID takes a free slot, or takes a vote from both: the message
+    // the sender is repeating keeps its slot, a stale one frees it within kVotes
+    // frames. A slot out of votes keeps its fragments until another message claims it.
+    Slot *found = nullptr;
+    for (Slot &s : slots_) if (s.id == id && (s.votes || s.have)) found = &s;
+    // Another copy under the ID of a message the session used: a new message that
+    // drew the same ID. Start over rather than outvote the old one.
     const uint16_t bit = static_cast<uint16_t>(1) << index;
-    if (seen_ & bit) {
-        if (memcmp(incoming_ + index * 5, frame + 1, 5)) {
-            seen_ = 0;
-            receiving_ = false;
+    if (found && found->used && (found->have & bit) && memcmp(found->data + index * 5, frame + 1, 5))
+        found->have = found->fresh = 0, found->used = false;
+    if (!found) {
+        // Take an empty slot, else one whose message the session used, else the one
+        // out of votes with the fewest fragments.
+        for (Slot &s : slots_) if (!found && !s.votes && !s.have) found = &s;
+        for (Slot &s : slots_) if (!found && s.used) found = &s;
+        if (!found)
+            for (Slot &s : slots_)
+                if (!s.votes && (!found || __builtin_popcount(s.have) < __builtin_popcount(found->have)))
+                    found = &s;
+        if (!found) {
+            for (Slot &s : slots_) --s.votes;
+            return false;
         }
-        return false;
+        found->id = id;
+        found->have = found->fresh = 0;
+        found->votes = 0;
+        found->used = false;
     }
-    memcpy(incoming_ + index * 5, frame + 1, 5);
-    seen_ |= bit;
+    if (found->votes < kVotes) ++found->votes;
+    Slot &slot = *found;
+    uint8_t *chunk = slot.data + index * 5, *alt = slot.alt + index * 5;
+    int8_t &balance = slot.balance[index];
+    if (!(slot.have & bit)) {
+        memcpy(chunk, frame + 1, 5);
+        memcpy(alt, frame + 1, 5);
+        balance = 1;
+        slot.have |= bit;
+    } else if (!memcmp(chunk, frame + 1, 5)) {
+        if (balance < 2) ++balance;
+    } else {
+        // Two copies under one ID: an older message with the ID of the current one,
+        // or a new message that drew the same ID. Use the copy heard more often
+        // lately, so neither can corrupt the other on every pass.
+        if (memcmp(alt, frame + 1, 5)) memcpy(alt, frame + 1, 5);
+        if (--balance <= 0) {
+            uint8_t t[5];
+            memcpy(t, chunk, 5); memcpy(chunk, alt, 5); memcpy(alt, t, 5);
+            balance = 1;
+        }
+    }
+    slot.fresh |= bit;
     // Fragment 0 carries the type, which sets the fragment count.
-    const uint16_t all = (1u << fragments(incoming_[1])) - 1;
-    if (!(seen_ & 1) || (seen_ & all) != all) return false;
-    unpack(incoming_, out);
-    seen_ = 0;
+    const uint16_t all = (1u << fragments(slot.data[1])) - 1;
+    if ((slot.fresh & all) != all || (slot.have & all) != all) return false;
+    unpack(slot.data, out);
+    slot.fresh = 0;
+    last_ = static_cast<uint8_t>(&slot - slots_);
     return true;
+}
+
+void MurmurSessionFrames::used()
+{
+    if (last_ < 2) slots_[last_].used = true;
 }
 #endif

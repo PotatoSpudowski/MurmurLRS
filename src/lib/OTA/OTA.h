@@ -238,6 +238,7 @@ void MurmurRecordSlotIgnored(const OTA_Packet_s *packet);
 bool MurmurSessionReady();
 bool MurmurSessionChanged();
 bool MurmurHasAuthenticatedData();
+bool MurmurNonceAligned();
 bool MurmurPrepareSessionPacket(OTA_Packet_s *packet);
 // Gemini telemetry: one encrypted packet on both radios. Two different packets
 // per slot need two counters, which pushes the RX ahead faster than the TX follows.

@@ -28,7 +28,7 @@ extern void MurmurTrackNonce();
 extern void MurmurResetCounter();
 extern void MurmurResyncCounter(uint32_t missedSlots);
 
-static OTA_Packet_s packets[6];
+static OTA_Packet_s packets[24];
 static uint8_t payloadSize;
 
 static void prepare(uint8_t packetSize, bool senderTx = true, uint32_t start = 10)
@@ -41,7 +41,7 @@ static void prepare(uint8_t packetSize, bool senderTx = true, uint32_t start = 1
         OtaNonce = counter;
         MurmurTrackNonce();
     }
-    for (unsigned i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < 24; ++i) {
         OtaNonce = start + i;
         std::memset(&packets[i], 0, sizeof(packets[i]));
         packets[i].std.type = PACKET_TYPE_DATA;
@@ -94,6 +94,30 @@ void test_acquisition_packets_remain_replay_protected()
         TEST_ASSERT_TRUE(receive(2, 12));
         TEST_ASSERT_FALSE(receive(0, 10));
         TEST_ASSERT_FALSE(receive(1, 11));
+    }
+}
+
+void test_nonce_aligned_only_while_packets_use_otanonce()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        prepare(size);
+        TEST_ASSERT_FALSE(MurmurNonceAligned());
+        receive(0, 10); receive(1, 11);
+        TEST_ASSERT_TRUE(receive(2, 12));
+        TEST_ASSERT_TRUE(MurmurNonceAligned());
+        // The receiver's slot clock runs one ahead: packets still decrypt, one slot
+        // back, within a few packets.
+        unsigned i = 3;
+        while (i < 12 && !receive(i, 10 + i + 1)) ++i;
+        TEST_ASSERT_LESS_THAN_UINT(12, i);
+        TEST_ASSERT_FALSE(MurmurNonceAligned());
+        // Clock corrected: back to OtaNonce itself within a few packets.
+        ++i;
+        while (i < 24 && !receive(i, 10 + i)) ++i;
+        TEST_ASSERT_LESS_THAN_UINT(24, i);
+        TEST_ASSERT_TRUE(MurmurNonceAligned());
+        MurmurResetCounter(); // disconnect or rate change
+        TEST_ASSERT_FALSE(MurmurNonceAligned());
     }
 }
 
@@ -653,6 +677,7 @@ int main()
     RUN_TEST(test_uplink_both_sizes);
     RUN_TEST(test_repeated_packet_cannot_acquire);
     RUN_TEST(test_acquisition_packets_remain_replay_protected);
+    RUN_TEST(test_nonce_aligned_only_while_packets_use_otanonce);
     RUN_TEST(test_downlink_both_sizes);
     RUN_TEST(test_tampering_does_not_consume_counter);
     RUN_TEST(test_nonce_wrap);

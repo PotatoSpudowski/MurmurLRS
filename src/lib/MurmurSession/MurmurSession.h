@@ -27,18 +27,30 @@ public:
     // wire omits (the receiver's own challenges) before the usual checks.
     uint8_t receiveFramed(const uint8_t message[MessageSize], uint8_t out[MessageSize]);
     bool retry(uint8_t out[MessageSize]) const;
+    // Current time in ms, for the age of a displaced exchange (RX). Without calls,
+    // every exchange counts as new.
+    void tick(uint32_t now) { now_ = now; }
     bool getKeys(uint8_t uplink[16], uint8_t downlink[16]) const;
     bool active() const { return active_; }
 
 private:
     enum Phase : uint8_t { Idle, HelloSent, ReplySent, ConfirmSent, Established };
     enum Type : uint8_t { Hello = 1, Reply = 2, Confirm = 3, Ready = 4 };
-    bool isTx_, active_, haveNonce_;
+    bool isTx_, active_, haveNonce_, haveSpare_;
     Phase phase_;
     Random random_;
     void *randomContext_;
     uint8_t master_[16], lastNonce_[16];
     uint8_t pending_[32], completed_[32]; // TX challenge || RX challenge
+    uint8_t spare_[32]; // RX: the exchange the latest new HELLO displaced
+    // RX: when pending_ and spare_ were first answered. A displaced exchange stays
+    // usable for kSpareMs from then, and repeated HELLOs do not extend it. This is a
+    // trade-off: an exchange the TX gave up on can only come back if its HELLO first
+    // got through late, and a displaced exchange whose CONFIRM takes longer is lost.
+    // Either way the TX's 10 s retry recovers.
+    uint32_t now_ = 0, pendingAt_ = 0, spareAt_ = 0;
+    static constexpr uint32_t kSpareMs = 5000;
+    bool spareFresh() const { return haveSpare_ && now_ - spareAt_ < kSpareMs; }
     uint8_t uplink_[16], downlink_[16];
 
     bool fresh(uint8_t out[16]);
@@ -63,11 +75,23 @@ public:
     // Output is unpacked; pass it to MurmurSession::receiveFramed().
     bool receive(const uint8_t *frame, size_t length,
                  uint8_t out[MurmurSession::MessageSize]);
+    // The session used the message receive() returned last: its slot may be reused.
+    void used();
 private:
-    uint8_t outgoing_[50], incoming_[50];
-    uint16_t seen_;
-    uint8_t sendId_, receiveId_, cursor_, count_, pass_;
-    bool haveOutgoing_, sending_, receiving_;
+    // Per fragment: the copy in use, one other copy, and a balance between them.
+    struct Slot {
+        uint8_t data[50], alt[50];
+        int8_t balance[10];
+        uint16_t have, fresh; // have a copy, received since the last delivery
+        uint8_t id, votes;
+        bool used;
+    };
+    static constexpr uint8_t kVotes = 4;
+    uint8_t outgoing_[50];
+    Slot slots_[2]; // two messages assembled at once
+    uint8_t last_ = 2; // the slot receive() delivered last (2: none)
+    uint8_t sendId_, cursor_, count_, pass_;
+    bool haveOutgoing_, sending_;
 };
 
 // RFC 5869 extract/expand, fixed to SHA-256 and one output block (32 bytes).
