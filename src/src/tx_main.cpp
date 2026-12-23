@@ -1565,6 +1565,8 @@ void loop()
   uint32_t now = millis();
 #if defined(MURMUR_ENCRYPT)
   MurmurPoll(now);
+  if (MurmurSessionChanged())
+    syncSpamCounter = 1; // as the TLM boost does
 #endif
 
   HandleUARTout(); // Only used for non-CRSF output

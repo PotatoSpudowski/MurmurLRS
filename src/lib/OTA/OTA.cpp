@@ -138,12 +138,15 @@ void MurmurInstallSessionKeys(const uint8_t up[16], const uint8_t down[16])
     murmur_key_ready = true;
 }
 
+static bool murmur_last_ready; // MurmurSessionChanged()
+
 void MurmurInit(bool is_tx, MurmurSession::Random random, void *context)
 {
     // Called before radio callbacks can run. Reinitialization in native tests
     // models reboot; firmware never resets a live link from cleartext SYNC.
     if (murmur_link) murmur_link->~MurmurLink();
     murmur_is_tx = is_tx;
+    murmur_last_ready = false;
     MurmurInvalidateSession();
     murmur_link = new (murmur_link_storage) MurmurLink(is_tx, murmur_build_key,
         random, context, MurmurInstallSessionKeys, MurmurInvalidateSession);
@@ -163,6 +166,16 @@ void MurmurPoll(uint32_t now)
 bool ICACHE_RAM_ATTR MurmurSessionReady()
 {
     return murmur_link && murmur_link->ready();
+}
+
+// True once each time MurmurSessionReady() changes. Keying forces TLM 1:2, so the
+// TX announces the new ratio with sync spam instead of waiting for the next SYNC.
+bool MurmurSessionChanged()
+{
+    const bool ready = MurmurSessionReady();
+    if (ready == murmur_last_ready) return false;
+    murmur_last_ready = ready;
+    return true;
 }
 
 bool ICACHE_RAM_ATTR MurmurHasAuthenticatedData()
@@ -202,6 +215,21 @@ void MurmurResetCounter()
         murmur_acquire_scan_pos = murmur_replay_state.highest >> 8;
 }
 
+// RX resync after a disconnect. Its slot timer stopped but the TX kept counting,
+// so move the expected epoch by the slots missed. Acquisition then starts near
+// the TX counter instead of scanning epoch by epoch (seconds after long losses).
+void MurmurResyncCounter(uint32_t missedSlots)
+{
+    {
+        MurmurLock lock;
+        if (murmur_key_ready) {
+            const int64_t ahead = ((int64_t)murmur_nonce_epoch << 8) + murmur_prev_nonce + missedSlots - OtaNonce + 128;
+            murmur_nonce_epoch = ahead < 0 ? 0 : (uint32_t)std::min<int64_t>(ahead >> 8, MURMUR_MAX_EPOCH);
+        }
+    }
+    MurmurResetCounter();
+}
+
 void ICACHE_RAM_ATTR MurmurTrackNonce()
 {
     MurmurLock lock;
@@ -228,8 +256,24 @@ static void ICACHE_RAM_ATTR MurmurGeneratePacketCrc(OTA_Packet_s * const otaPktP
     uint8_t raw_header = ((uint8_t*)otaPktPtr)[0];
     uint8_t ptype = raw_header & 0x03;
 
-    if (ptype == PACKET_TYPE_SYNC || ptype == PACKET_TYPE_SESSION) {
+    if (ptype == PACKET_TYPE_SESSION) {
         OriginalGenerateCrc(otaPktPtr);
+        return;
+    }
+    if (ptype == PACKET_TYPE_SYNC) {
+        // Authenticate SYNC with the shared master key, so only a peer holding
+        // the binding phrase can produce a SYNC the RX accepts. The tag covers
+        // the same bytes the stock CRC did and replaces that CRC field; SYNC
+        // stays cleartext. Only the TX sends SYNC.
+        uint8_t *data = (uint8_t*)otaPktPtr;
+        if (OtaIsFullRes) {
+            otaPktPtr->full.crc = murmur_frame_mac(murmur_build_key, data, OTA8_CRC_CALC_LEN, 16);
+        } else {
+            otaPktPtr->std.crcHigh = 0;
+            uint16_t mac = murmur_frame_mac(murmur_build_key, data, OTA4_CRC_CALC_LEN, 14);
+            otaPktPtr->std.crcHigh = (mac >> 8);
+            otaPktPtr->std.crcLow = mac & 0xFF;
+        }
         return;
     }
     MurmurTrackNonce();
@@ -284,7 +328,22 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
     uint8_t raw_header = ((uint8_t*)otaPktPtr)[0];
     uint8_t ptype = raw_header & 0x03;
 
-    if (ptype == PACKET_TYPE_SYNC) return !murmur_is_tx && OriginalValidateCrc(otaPktPtr);
+    if (ptype == PACKET_TYPE_SYNC) {
+        // Verify the master-key tag instead of the stock CRC. Only the RX
+        // accepts SYNC. The tag is as short as the CRC it replaces (14 or 16
+        // bits), so a random guess passes with the same odds as for a data
+        // packet. It is deterministic: a verbatim replay of a genuine past
+        // SYNC still validates, as it did under the stock CRC.
+        if (murmur_is_tx) return false;
+        uint8_t *data = (uint8_t*)otaPktPtr;
+        if (OtaIsFullRes) {
+            uint16_t received_mac = otaPktPtr->full.crc;
+            return murmur_frame_mac(murmur_build_key, data, OTA8_CRC_CALC_LEN, 16) == received_mac;
+        }
+        uint16_t received_mac = ((uint16_t)otaPktPtr->std.crcHigh << 8) | otaPktPtr->std.crcLow;
+        otaPktPtr->std.crcHigh = 0;
+        return murmur_frame_mac(murmur_build_key, data, OTA4_CRC_CALC_LEN, 14) == received_mac;
+    }
     if (ptype == PACKET_TYPE_SESSION) {
         if (!OriginalValidateCrc(otaPktPtr)) return false;
         if (murmur_link) murmur_link->receive(reinterpret_cast<uint8_t *>(otaPktPtr) + 1);
