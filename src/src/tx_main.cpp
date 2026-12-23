@@ -80,6 +80,16 @@ volatile uint8_t syncSpamCounterAfterRateChange = 0;
 uint32_t rfModeLastChangedMS = 0;
 uint32_t SyncPacketLastSent = 0;
 static enum { stbIdle, stbRequested, stbBoosting } syncTelemBoostState = stbIdle;
+
+// Ask for a SYNC soon. If some are due anyway, don't cut them short.
+static void ICACHE_RAM_ATTR RequestSync()
+{
+#if defined(MURMUR_ENCRYPT)
+  if (syncSpamCounter)
+    return;
+#endif
+  syncSpamCounter = 1;
+}
 ////////////////////////////////////////////////
 
 static uint32_t LastTLMpacketRecv_Ms = 0;
@@ -650,7 +660,7 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
       BindingSendCount++;
       // If not in TlmBurst, request a sync packet soon to trigger higher download bandwidth for reply
       if (syncTelemBoostState == stbIdle)
-        syncSpamCounter = 1;
+        RequestSync();
       syncTelemBoostState = stbRequested;
     }
     else
@@ -1026,12 +1036,37 @@ void clearOTAQueue()
     otaConnector.resetOutputQueue();
 }
 
+/***
+ * @brief How many SYNCs announce a config change. An RX that misses them all after a rate change
+ * stays on the old rate, so send up to 10 for that. One that hears the first has no RC until the
+ * TX follows, and tries the old rate again after about 4 hop cycles at the new one. So send more
+ * than syncSpamAmount only if the last goes out within 120ms and one hop cycle of the first.
+ */
+static uint8_t SyncSpamAmountBeforeChange()
+{
+#if defined(MURMUR_ENCRYPT)
+  const auto *current = ExpressLRS_currAirRate_Modparams; // nullptr if the radio failed to start
+  if (current && config.GetRate() != current->index)
+  {
+    const auto *next = get_elrs_airRateConfig(config.GetRate());
+    const bool secondBand = FHSSusableChannelsDual && RadioBandMod::isB2G4(next->radio_type);
+    const uint32_t channels = secondBand ? FHSSusableChannelsDual : FHSSusableChannels;
+    const uint32_t hopCycle = channels * next->FHSShopInterval * next->interval;
+    // Sync spam goes out in slots 1 and 2 of a hop, but at 1:2 slot 2 is telemetry
+    const uint32_t slotsPerSync = ExpressLRS_currTlmDenom == 2 ? current->FHSShopInterval : 2;
+    const uint32_t afterFirst = std::min<uint32_t>(120000, hopCycle) / (slotsPerSync * current->interval);
+    return constrain(1 + afterFirst, syncSpamAmount, 10);
+  }
+#endif
+  return syncSpamAmount;
+}
+
 void SetSyncSpam()
 {
   // Send sync spam if a UI device has requested to and the config has changed
   if (config.IsModified())
   {
-    syncSpamCounter = syncSpamAmount;
+    syncSpamCounter = SyncSpamAmountBeforeChange();
     syncSpamCounterAfterRateChange = syncSpamAmountAfterRateChange;
   }
 }
@@ -1590,7 +1625,7 @@ void loop()
 #if defined(MURMUR_ENCRYPT)
   MurmurPoll(now);
   if (MurmurSessionChanged())
-    syncSpamCounter = 1; // as the TLM boost does
+    RequestSync(); // as the TLM boost does
 #endif
 
   HandleUARTout(); // Only used for non-CRSF output
