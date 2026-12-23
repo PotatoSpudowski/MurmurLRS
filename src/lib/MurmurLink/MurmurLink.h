@@ -26,9 +26,17 @@ private:
     bool tx_, started_ = false;
     bool haveData_ = false, healthy_ = false, ready_ = false, goodData_ = false, restart_ = false;
     bool probing_ = false; // TX: new handshake pending while the current keys stay in use
+    bool noEntropy_ = false; // TX: the last start got no challenge; retry after 10 s
     bool output_ = false;
     uint8_t outgoing_[50] = {}, incoming_[8][6] = {}; // outgoing_ holds the packed message
     uint8_t id_ = 0, cursor_ = 0, fragments_ = 10, head_ = 0, count_ = 0, sparse_ = 0, idle_ = 0;
+    uint8_t idleRun_ = 0; // idle envelopes since the last handshake fragment from the peer
+    // TX: since the last publish or authenticated downlink, a whole REPLY arrived
+    // that no exchange of ours expects, after a second without authenticated downlink.
+    bool stray_ = false;
+    // Idle envelopes in a row after CONFIRM that mean the RX lost the handshake:
+    // 160 ms at 200Hz with TLM 1:2, 1.3 s at 25Hz.
+    static constexpr uint8_t kLostIdleRun = 16;
     uint32_t lastGood_ = 0, lastStart_ = 0;
     void publish(const uint8_t message[50]);
 };

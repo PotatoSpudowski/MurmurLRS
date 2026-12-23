@@ -125,9 +125,12 @@ structural bounds, not measurements of device execution time.
   and no accepted encrypted downlink for one second, e.g. after an RX reboot),
   the TX starts a new exchange but keeps its current keys and RC until an
   authenticated REPLY arrives, because idle envelopes carry no
-  authentication. Counter exhaustion restarts negotiation and suspends
-  application traffic. No plaintext or persistent-master-key data fallback
-  exists.
+  authentication. Sixteen idle envelopes in a row after the TX sent CONFIRM
+  mean the RX lost the exchange (rebooted before CONFIRM arrived), so the TX
+  starts over at once instead of waiting for the ten-second retry. A live RX
+  repeats REPLY or READY, and any of its fragments resets that run. Counter
+  exhaustion restarts negotiation and suspends application traffic. No
+  plaintext or persistent-master-key data fallback exists.
 - RX repeats READY until authenticated uplink proves the TX received it. Repeated
   confirmations never reinstall keys. HELLO replies are limited to one in 16
   downlink opportunities while the RX has recent authenticated traffic.
