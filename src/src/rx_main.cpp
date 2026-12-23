@@ -857,13 +857,17 @@ void ICACHE_RAM_ATTR HWtimerCallbackTock()
 
 #if defined(MURMUR_ENCRYPT)
 static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResyncCounter()
-static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, rate a SYNC moved us to
+static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, other rate the TX may be on
+static bool murmurAltIsOld; // the other rate is the one we came from, not one a SYNC moved us to
 static uint8_t murmurSeenRate; // rate the locked-rate fallback last saw
 static uint32_t murmurAltSince; // when the locked receiver last changed rate
 // Wait at least this long for a SYNC on either rate. With few hop channels or at 1000Hz, 4 hop
 // cycles can be over before the TX has announced a change and saved it. The TX then sends one
 // SYNC, and if that is lost, the next one can take almost 2 s.
 static constexpr uint32_t murmurMinRateWait = 2000;
+// The pilot may go straight back to the old rate. A receiver that misses that would stay on the new
+// one for good, so it also tries the old rate until the new one has worked for this long.
+static constexpr int32_t murmurOldRateMemory = 10000;
 
 // Authenticated packets in the last half second, decrypted at OtaNonce itself, prove
 // our nonce and FHSS position. The TX's current SYNC always agrees with them, so one
@@ -901,6 +905,12 @@ void LostConnection(bool resumeRx)
     extern void MurmurResetCounter();
     MurmurResetCounter();
     if (connectionState != disconnected) murmurLostMillis = millis();
+    if (connectionState == connected)
+    {
+        murmurSeenRate = UINT8_MAX; // cycleRfMode() starts with a full wait on this rate
+        if ((int32_t)(LastValidPacket - GotConnectionMillis) > murmurOldRateMemory)
+            murmurAltRate = murmurLockedRate;
+    }
 #endif
 
     setConnectionState(disconnected); //set lost connection
@@ -965,10 +975,18 @@ void GotConnection(unsigned long now)
         return; // Already connected
     }
 
-    LockRFmode = firmwareOptions.lock_on_first_connection;
 #if defined(MURMUR_ENCRYPT)
-    murmurLockedRate = murmurAltRate = murmurSeenRate = ExpressLRS_currAirRate_Modparams->index;
+    const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
+    if (LockRFmode && rate != murmurLockedRate)
+    {
+        murmurAltRate = murmurLockedRate;
+        murmurAltIsOld = true;
+    }
+    else if (!murmurAltIsOld) // after a dropout, keep the old rate if we still remember it
+        murmurAltRate = rate;
+    murmurLockedRate = murmurSeenRate = rate;
 #endif
+    LockRFmode = firmwareOptions.lock_on_first_connection;
 
     setConnectionState(connected); //we got a packet, therefore no lost connection
     RXtimerState = tim_tentative;
@@ -1807,19 +1825,27 @@ static void cycleRfMode(unsigned long now)
 #if defined(MURMUR_ENCRYPT)
     // A locked receiver keeps the rate it connected on, but a SYNC can move it. If
     // nothing answers there, alternate with the locked rate, so the receiver always
-    // returns to the rate it connected on.
+    // returns to the rate it connected on. After a change, alternate with the old rate
+    // for a while, but stay there only for as long as it takes to hear one SYNC.
     if (LockRFmode && connectionState == disconnected)
     {
         const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
+        const uint32_t wait = murmurAltIsOld && rate == murmurAltRate
+            ? cycleInterval + ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected
+            : std::max(4 * cycleInterval, murmurMinRateWait);
         // Its own timer, restarted on every rate change: tentative connections and
         // aborted syncs restart RFmodeLastCycled, so that one could never run out.
         if (rate != murmurSeenRate)
         {
-            murmurSeenRate = rate; // just moved: give this rate a full period
+            murmurSeenRate = rate; // just moved or lost the link: give this rate a full period
             murmurAltSince = now;
-            if (rate != murmurLockedRate) murmurAltRate = rate;
+            if (rate != murmurLockedRate)
+            {
+                murmurAltRate = rate;
+                murmurAltIsOld = false;
+            }
         }
-        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > std::max(4 * cycleInterval, murmurMinRateWait))
+        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > wait)
         {
             murmurSeenRate = rate == murmurLockedRate ? murmurAltRate : murmurLockedRate;
             murmurAltSince = now;
