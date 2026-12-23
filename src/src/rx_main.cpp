@@ -868,6 +868,11 @@ static constexpr uint32_t murmurMinRateWait = 2000;
 // The pilot may go straight back to the old rate. A receiver that misses that would stay on the new
 // one for good, so it also tries the old rate until the new one has worked for this long.
 static constexpr int32_t murmurOldRateMemory = 10000;
+// A restarted receiver can't check any packet until it has a SYNC, and the TX takes up to 2 s to
+// notice the restart and send them often. So while searching all rates, wait at least this long
+// where packets come in at all. Coming back to that rate can take half a minute.
+static constexpr uint32_t murmurHeardWait = 5000;
+static volatile bool murmurHeard; // a packet has come in since the search moved to this rate
 
 // Authenticated packets in the last half second, decrypted at OtaNonce itself, prove
 // our nonce and FHSS position. The TX's current SYNC always agrees with them, so one
@@ -1251,6 +1256,9 @@ bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
         return false;
     }
     uint32_t const beginProcessing = micros();
+#if defined(MURMUR_ENCRYPT)
+    murmurHeard = true;
+#endif
 
     OTA_Packet_s * const otaPktPtr = (OTA_Packet_s * const)Radio.RXdataBuffer;
     OTA_Packet_s * const otaPktPtrSecond = (OTA_Packet_s * const)Radio.RXdataBufferSecond;
@@ -1823,6 +1831,11 @@ static void cycleRfMode(unsigned long now)
         return;
 
 #if defined(MURMUR_ENCRYPT)
+    // The TX is on this rate, so stay for as long as its SYNCs arrive. Keying the session can take
+    // longer than the wait below, because the TX first has to notice that the RX has restarted.
+    if (connectionState == tentative)
+        return;
+
     // A locked receiver keeps the rate it connected on, but a SYNC can move it. If
     // nothing answers there, alternate with the locked rate, so the receiver always
     // returns to the rate it connected on. After a change, alternate with the old rate
@@ -1857,6 +1870,9 @@ static void cycleRfMode(unsigned long now)
         }
         return;
     }
+
+    if (murmurHeard && now - RFmodeLastCycled <= murmurHeardWait)
+        return;
 #endif
 
     // Actually cycle the RF mode if not LOCK_ON_FIRST_CONNECTION
@@ -1866,6 +1882,9 @@ static void cycleRfMode(unsigned long now)
         LastSyncPacket = now;           // reset this variable
         // Display the current air rate to the user as an indicator something is happening
         SetRFLinkRate(scanIndex % RATE_MAX, false); // switch between rates
+#if defined(MURMUR_ENCRYPT)
+        murmurHeard = false;
+#endif
         LQCalc.reset100();
         LQCalcDVDA.reset100();
         scanIndex++;
