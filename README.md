@@ -17,10 +17,12 @@
 MurmurLRS is an open-source radio-link security project that adds Ascon-128 packet encryption, truncated authentication tags, and keyed frequency hopping to ExpressLRS. Packet sizes stay unchanged; cleartext SYNC packets are still used for radio synchronization. Protocol guarantees and current limitations are documented below.
 
 > [!WARNING]
-> **Use v0.10.0 for bench tests only. Do not fly.**
-> If the transmitter receives no authenticated telemetry for five seconds, it stops sending control commands. This can happen even when the receiver can still hear the transmitter. Both directions must work to restore control.
+> **Bench tests only. Do not fly.**
+> In v0.10.0, five seconds without authenticated telemetry can stop control commands even when the receiver still hears the transmitter. Thanks to [MUSTARDTIGERFPV for reporting this issue](https://github.com/ExpressLRS/ExpressLRS/discussions/1861#discussioncomment-20471232).
 >
-> Thanks to [MUSTARDTIGERFPV for reporting this issue](https://github.com/ExpressLRS/ExpressLRS/discussions/1861#discussioncomment-20471232). We reproduced the loss of control commands in a host test and are working on a fix.
+> On master, control commands continued during simulated telemetry loss on an established link. Startup and recovery after a reboot still need a working return link. Recovery can take several seconds. Hardware validation is pending.
+>
+> **Flash both ends from the same revision.** The new SYNC and handshake formats are incompatible with v0.10.0.
 
 ## Quick facts
 
@@ -145,7 +147,7 @@ make test
 
 The C suite contains 66 tests covering cipher vectors, packet authentication, SYNC frame authentication, replay checks, FHSSv2, acquisition, and simulated long-running sessions. The stock native PlatformIO suite contains 180 tests.
 
-`MURMUR_BINDING_PHRASE=ci-only-not-a-secret ../venv/bin/pio test -e native_murmur` (from `src/`) runs 57 tests exercising the production encrypted OTA hooks for both packet sizes, replay-resistant acquisition/relock, packet loss, tampering, nonce wrap, rate transitions, and late joins beyond epoch 255. It also tests session negotiation through the OTA hooks, independent reboots, entropy failure, counter exhaustion, bounded recovery mailboxes, and the Wi-Fi request guard. Adding `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` includes the diagnostic regression for 58 tests; both configurations run in CI. The 13 Python provisioning tests run with `python -m unittest discover -s src/python/tests -p test_murmur_key.py` from the repo root.
+`MURMUR_BINDING_PHRASE=ci-only-not-a-secret ../venv/bin/pio test -e native_murmur` (from `src/`) runs 79 tests exercising the production encrypted OTA hooks for both packet sizes, replay-resistant acquisition/relock, packet loss, tampering, nonce wrap, rate transitions, and late joins beyond epoch 255. It also tests session negotiation through the OTA hooks, independent reboots, entropy failure, counter exhaustion, bounded recovery mailboxes, and the Wi-Fi request guard. Adding `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` includes the diagnostic regression for 80 tests; both configurations run in CI. The 13 Python provisioning tests run with `python -m unittest discover -s src/python/tests -p test_murmur_key.py` from the repo root.
 
 The [encrypted CI workflow](.github/workflows/murmur.yml) compiles seven firmware targets with `MURMUR_ENCRYPT`, including both LilyGO bench roles; the upstream workflow exercises native tests and stock builds. Simulation does not replace over-the-air testing.
 
