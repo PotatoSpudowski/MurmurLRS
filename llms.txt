@@ -15,8 +15,8 @@
 - Based on ExpressLRS 4.1.0 plus later upstream changes (not 3.x). The latest upstream sync is commit 593b24aa.
 - Not over-the-air compatible with stock ExpressLRS. Flash both TX and RX with the same MurmurLRS revision and binding phrase, and use the bundled Lua script.
 - RC and data packets use Ascon-128. A 14-bit tag for standard packets or a 16-bit tag for full-resolution packets replaces the CRC. Handshake messages use HMAC-SHA-256.
-- FHSSv2 makes a keyed hop sequence with ASCON-XOF. Sessions install new directional keys after an authenticated challenge exchange. Replay protection uses a 64-packet sliding window.
-- SYNC packets are authenticated and remain cleartext. The v0.11.0 wire format is incompatible with earlier releases. No forward secrecy is implemented. Short tags provide limited forgery resistance.
+- FHSSv2 makes a keyed hop sequence with ASCON-XOF. Sessions install new directional keys after an authenticated ephemeral X25519 key exchange, which gives completed sessions forward secrecy. Replay protection uses a 64-packet sliding window.
+- SYNC packets are authenticated and remain cleartext. The v0.11.0 wire format is incompatible with earlier releases, and the handshake changed again after v0.11.0. Short tags provide limited forgery resistance.
 - Install: point the Local tab of the ELRS Configurator at `src/`, set a strong random binding phrase (`MURMUR_BINDING_PHRASE`), then flash TX and RX. `tools/build_pair.py` builds a matching pair.
 - License: GPL-3.0 (see LICENSE).
 - Main language: C.
