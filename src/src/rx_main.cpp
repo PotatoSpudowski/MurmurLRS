@@ -860,6 +860,10 @@ static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResy
 static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, rate a SYNC moved us to
 static uint8_t murmurSeenRate; // rate the locked-rate fallback last saw
 static uint32_t murmurAltSince; // when the locked receiver last changed rate
+// Wait at least this long for a SYNC on either rate. With few hop channels or at 1000Hz, 4 hop
+// cycles can be over before the TX has announced a change and saved it. The TX then sends one
+// SYNC, and if that is lost, the next one can take almost 2 s.
+static constexpr uint32_t murmurMinRateWait = 2000;
 
 // Authenticated packets in the last half second, decrypted at OtaNonce itself, prove
 // our nonce and FHSS position. The TX's current SYNC always agrees with them, so one
@@ -1799,7 +1803,7 @@ static void cycleRfMode(unsigned long now)
             murmurAltSince = now;
             if (rate != murmurLockedRate) murmurAltRate = rate;
         }
-        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > 4 * cycleInterval)
+        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > std::max(4 * cycleInterval, murmurMinRateWait))
         {
             murmurSeenRate = rate == murmurLockedRate ? murmurAltRate : murmurLockedRate;
             murmurAltSince = now;
