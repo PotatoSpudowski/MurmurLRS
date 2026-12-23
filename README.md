@@ -2,7 +2,7 @@
 
 <h1>MurmurLRS: Encrypted ExpressLRS</h1>
 
-<img alt="MurmurLRS banner: a drone sending encrypted packets to a ground station" src="/docs/banner.png" width="100%">
+<img alt="MurmurLRS encrypted radio link between a handheld RC transmitter and an FPV drone" src="/docs/banner.png" width="100%">
 
 [![Murmur encrypted checks](https://github.com/PotatoSpudowski/MurmurLRS/actions/workflows/murmur.yml/badge.svg)](https://github.com/PotatoSpudowski/MurmurLRS/actions/workflows/murmur.yml)
 [![Ascon-128](https://img.shields.io/badge/cipher-Ascon--128-blue?style=flat-square)](src/lib/MurmurEncrypt/)
