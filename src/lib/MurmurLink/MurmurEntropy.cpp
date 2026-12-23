@@ -2,6 +2,7 @@
 #if defined(MURMUR_ENCRYPT)
 #include "vendor/SHA256.h"
 #include "vendor/Crypto.h"
+#include <string.h>
 #if defined(PLATFORM_ESP32)
 #include <esp_system.h>
 #include <bootloader_random.h>
@@ -47,15 +48,24 @@ void MurmurEntropyInit()
 bool MurmurRandom(void *, uint8_t out[16])
 {
     if (!seeded || sequence == UINT64_MAX) return false;
-    uint8_t counter[8];
+    uint8_t counter[8], next[32];
     ++sequence;
     for (unsigned i = 0; i < 8; ++i) counter[i] = sequence >> (i * 8);
-    static const char domain[] = "MurmurLRS/challenge/v1";
+    // Every output also replaces the seed (fast key erasure), so RAM read later
+    // cannot give back earlier outputs: the ephemeral secrets of past sessions.
+    static const char outputDomain[] = "MurmurLRS/random/v2/output";
+    static const char seedDomain[] = "MurmurLRS/random/v2/next-seed";
     SHA256 hash;
     hash.resetHMAC(seed, sizeof(seed));
-    hash.update(domain, sizeof(domain) - 1);
+    hash.update(outputDomain, sizeof(outputDomain) - 1);
     hash.update(counter, sizeof(counter));
     hash.finalizeHMAC(seed, sizeof(seed), out, 16);
+    hash.resetHMAC(seed, sizeof(seed));
+    hash.update(seedDomain, sizeof(seedDomain) - 1);
+    hash.update(counter, sizeof(counter));
+    hash.finalizeHMAC(seed, sizeof(seed), next, sizeof(next));
+    memcpy(seed, next, sizeof(seed));
+    clean(next);
     return true;
 }
 #endif

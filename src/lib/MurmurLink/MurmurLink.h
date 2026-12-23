@@ -48,7 +48,8 @@ private:
 };
 
 // Seed once at the very beginning of setup, before ADC, WiFi and devices init.
-// Challenge generation thereafter uses a boot-seeded HMAC counter PRF.
+// Random values thereafter come from a boot-seeded HMAC PRF that replaces its
+// seed with every output.
 void MurmurEntropyInit();
 bool MurmurRandom(void *, uint8_t out[16]);
 #endif
