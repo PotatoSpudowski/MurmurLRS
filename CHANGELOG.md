@@ -4,6 +4,19 @@ All notable changes to MurmurLRS are documented here.
 
 ## Unreleased
 
+## v0.11.0 (2026-12-23)
+
+**Upgrade the transmitter and receiver together.** The SYNC and handshake formats changed. Both endpoints must use v0.11.0, the same private binding phrase and compatible RF settings. Use the bundled Lua script.
+
+- Keep sending RC commands on an established link when telemetry stops. In v0.10.0, five seconds without authenticated telemetry stopped control commands.
+- Reduce the handshake from 40 packets to 22 before retries. Resume negotiation sooner if the receiver restarts during recovery. Startup and reboot recovery still require two-way communication and can take several seconds.
+- Authenticate cleartext SYNC packets and ignore timing or hop changes that conflict with recent authenticated data. Retain handshake progress when fragments from different messages arrive together.
+- Send one encrypted telemetry packet over both Gemini radios to keep counters aligned. This reduces peak telemetry capacity compared with split transmission.
+
+**Verification.** The eight-second telemetry outage simulation covered 600 radio, rate and antenna combinations. The longest gap between decoded RC packets was 120 ms. The repeated receiver reboot simulation covered 100 restart timings at each of two rates. See [protocol limits](https://github.com/PotatoSpudowski/MurmurLRS/blob/v0.11.0/README.md#security-limits).
+
+Thanks to [@KyokushinPL](https://github.com/KyokushinPL) for the fixes and simulator, and [@MUSTARDTIGERFPV](https://github.com/ExpressLRS/ExpressLRS/discussions/1861#discussioncomment-20471232) for reporting the telemetry dependency.
+
 ## v0.10.0 (2026-12-15)
 
 This release brings in [ExpressLRS master through 593b24aa](https://github.com/ExpressLRS/ExpressLRS/commit/593b24aa), including the earlier sync through `36c1bf26`.

@@ -5,7 +5,7 @@
 ## Canonical links
 
 - Repository: https://github.com/PotatoSpudowski/MurmurLRS
-- Releases: https://github.com/PotatoSpudowski/MurmurLRS/releases (latest: v0.10.0)
+- Releases: https://github.com/PotatoSpudowski/MurmurLRS/releases (latest: v0.11.0)
 - Session protocol and diagnostics: https://github.com/PotatoSpudowski/MurmurLRS/blob/master/src/lib/MurmurSession/README.md
 - Upstream project: https://github.com/ExpressLRS/ExpressLRS
 - Community launch post: https://www.reddit.com/r/fpv/comments/1sl5hf1/
@@ -16,7 +16,7 @@
 - Not over-the-air compatible with stock ExpressLRS. Flash both TX and RX with the same MurmurLRS revision and binding phrase, and use the bundled Lua script.
 - RC and data packets use Ascon-128. A 14-bit tag for standard packets or a 16-bit tag for full-resolution packets replaces the CRC. Handshake messages use HMAC-SHA-256.
 - FHSSv2 makes a keyed hop sequence with ASCON-XOF. Sessions install new directional keys after an authenticated challenge exchange. Replay protection uses a 64-packet sliding window.
-- SYNC packets stay cleartext. No forward secrecy is implemented. Short tags provide limited forgery resistance.
+- SYNC packets are authenticated and remain cleartext. The v0.11.0 wire format is incompatible with earlier releases. No forward secrecy is implemented. Short tags provide limited forgery resistance.
 - Install: point the Local tab of the ELRS Configurator at `src/`, set a strong random binding phrase (`MURMUR_BINDING_PHRASE`), then flash TX and RX. `tools/build_pair.py` builds a matching pair.
 - License: GPL-3.0 (see LICENSE).
 - Main language: C.
