@@ -65,7 +65,16 @@ char backpackVersion[32] = "";
 ////////////SYNC PACKET/////////
 /// sync packet spamming on mode change vars ///
 #define syncSpamAmount 3
+#if defined(MURMUR_ENCRYPT)
+// Telemetry from the old rate keeps the TX connected for half a second or more after a rate
+// change. That must not end the spam: an RX that missed the first SYNC also listens on its
+// old rate, so keep sending until telemetry arrives at the new one.
+#define syncSpamAmountAfterRateChange 40
+static volatile bool tlmSinceRateChange = false; // since SetRFLinkRate()
+#else
 #define syncSpamAmountAfterRateChange 10
+static constexpr bool tlmSinceRateChange = true;
+#endif
 volatile uint8_t syncSpamCounter = 0;
 volatile uint8_t syncSpamCounterAfterRateChange = 0;
 uint32_t rfModeLastChangedMS = 0;
@@ -261,6 +270,7 @@ static bool ICACHE_RAM_ATTR ProcessDownlinkPacket(SX12xxDriverCommon::rx_status 
 
 #if defined(MURMUR_ENCRYPT)
   if (otaPktPtr->std.type == PACKET_TYPE_SESSION) return true;
+  tlmSinceRateChange = true;
 #endif
   LastTLMpacketRecv_Ms = millis();
   LqTQly.add();
@@ -428,7 +438,7 @@ void ICACHE_RAM_ATTR GenerateSyncPacketData(OTA_Sync_s * const syncPtr)
   if (syncSpamCounterAfterRateChange && Index == ExpressLRS_currAirRate_Modparams->index)
   {
     --syncSpamCounterAfterRateChange;
-    if (connectionState == connected) // We are connected again after a rate change.  No need to keep spaming sync.
+    if (connectionState == connected && tlmSinceRateChange) // We are connected again after a rate change.  No need to keep spaming sync.
       syncSpamCounterAfterRateChange = 0;
   }
 
@@ -535,6 +545,7 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
 #if defined(MURMUR_ENCRYPT)
   extern void MurmurResetCounter();
   MurmurResetCounter();
+  tlmSinceRateChange = false;
 #endif
 
   OtaUpdateSerializers(newSwitchMode, ModParams->PayloadLength);
