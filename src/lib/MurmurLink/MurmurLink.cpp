@@ -30,6 +30,7 @@ void MurmurLink::publish(const uint8_t message[50])
         idle_ = 0; // count idle envelopes per message
         idleRun_ = 0;
         stray_ = false;
+        strayMessages_ = 0;
     }
     output_ = true;
 }
@@ -190,12 +191,15 @@ void MurmurLink::poll(uint32_t now)
         assembler_.used();
         strayRun_ = 0;
     } else if (tx_) {
-        // After our CONFIRM, a message of another exchange (see lost, above). It also
-        // makes a probe due again, as an idle envelope does.
+        // After our CONFIRM, a message of another exchange (see lost, above). A second
+        // one also makes a probe due again, as an idle envelope does. One alone does
+        // not: a stale message, or one put together from two messages under the same
+        // ID, must not drop an exchange that the RX may already have completed.
         MurmurLock lock;
         if (outgoing_[1] == 3) { // 3: CONFIRM
             if (strayRun_ < kLostStrayRun) strayRun_ += MurmurSessionFrames::fragments(message[1]);
-            stray_ = true;
+            if (strayMessages_ < kStrayMessages) ++strayMessages_;
+            if (strayMessages_ >= kStrayMessages) stray_ = true;
         }
     }
     if (result & MurmurSession::Activated) {
@@ -210,6 +214,8 @@ void MurmurLink::poll(uint32_t now)
             goodData_ = false;
             haveData_ = false;
             idle_ = 0;
+            stray_ = false; // what arrived during the exchange is settled now
+            strayRun_ = strayMessages_ = 0;
             lastGood_ = now;
         }
         clean(up); clean(down);
