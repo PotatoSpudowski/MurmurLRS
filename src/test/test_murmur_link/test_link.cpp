@@ -589,6 +589,123 @@ void test_late_reply_finishes_before_retry() {
     TEST_ASSERT_EQUAL(1,txInstalls);
 }
 
+// After our CONFIRM, one message the TX cannot use: a stale one, or one put together
+// from two messages under the same ID. Here a READY without a valid tag, under another
+// ID than the RX is using.
+static void strayReady(Pair &p, uint8_t rxId) {
+    const uint8_t id = (rxId ^ 8) << 4;
+    const uint8_t ready[4][6] = {{uint8_t(id | 0),1,4,0x11,0x22,0x33},{uint8_t(id | 1),9,9,9,9,9},
+                                 {uint8_t(id | 2),7,7,7,7,7},{uint8_t(id | 3),5,5,5,5,5}};
+    for (unsigned i=0;i<4;++i) { p.tx->receive(ready[i]); p.tx->poll(p.time); }
+}
+// The TX probes after an RX reboot. The RX hears it only after 5.8 s, and its READY
+// comes only after the 10 s retry because the downlink fades. Returns how long the
+// probe took and how many HELLO passes the TX sent after its CONFIRM.
+static uint32_t probeWithLateReady(bool stray, unsigned *hellosAfterConfirm) {
+    Pair p; p.connect();
+    p.bootRx();
+    uint32_t probeAt = 0; bool confirmed = false, strayDone = !stray; uint8_t rxId = 0;
+    *hellosAfterConfirm = 0;
+    for (; !(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16)); p.time += 10) {
+        TEST_ASSERT_LESS_THAN(30000,p.time - probeAt);
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        if (!probeAt && !p.tx->ready()) probeAt = p.time;
+        const uint32_t t = probeAt ? p.time - probeAt : 0;
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) {
+            if ((f[0] & 15) == 0) {
+                if (confirmed && f[2] == 1) ++*hellosAfterConfirm;
+                if (f[2] == 3) confirmed = true;
+            }
+            if (probeAt && t >= 5800) p.rx->receive(f);
+        }
+        const bool rxSends = p.rx->takeFrame(f);
+        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (rxSends) rxId = f[0] >> 4;
+        const bool fade = rxKeyed && t < 10500;
+        if ((rxSends || !p.rx->ready()) && !fade) p.tx->receive(f);
+        if (confirmed && !strayDone) { strayReady(p, rxId); strayDone = true; }
+    }
+    TEST_ASSERT_TRUE(strayDone);
+    TEST_ASSERT_EQUAL(2,rxInstalls); // once in connect(), once for the probe
+    return p.time - probeAt;
+}
+// That one message must not make the TX drop an exchange the RX has completed.
+void test_stray_message_after_confirm_does_not_restart_probe() {
+    unsigned hellos;
+    const uint32_t clean = probeWithLateReady(false, &hellos);
+    TEST_ASSERT_EQUAL(0,hellos);
+    const uint32_t done = probeWithLateReady(true, &hellos);
+    TEST_ASSERT_EQUAL(0,hellos);
+    TEST_ASSERT_LESS_THAN(clean + 200,done);
+}
+// Nor may it start a probe after the exchange completed, when telemetry then pauses.
+void test_stray_message_is_forgotten_once_the_exchange_completes() {
+    Pair p;
+    bool confirmed = false, strayDone = false; uint8_t rxId = 0;
+    for (unsigned i=0; !(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16)); ++i, p.time += 10) {
+        TEST_ASSERT_LESS_THAN(2500,i);
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) {
+            if ((f[0] & 15) == 0 && f[2] == 3) confirmed = true;
+            p.rx->receive(f);
+        }
+        const bool rxSends = p.rx->takeFrame(f);
+        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (rxSends) rxId = f[0] >> 4;
+        if (rxSends || !p.rx->ready()) p.tx->receive(f);
+        if (confirmed && !strayDone) { strayReady(p, rxId); strayDone = true; }
+    }
+    TEST_ASSERT_TRUE(strayDone);
+    for (unsigned i=0;i<300;++i) { p.step(false,true,false); TEST_ASSERT_TRUE(p.tx->ready()); } // 3 s
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+
+// The RX reboots while the probing TX waits for READY, and answers an old HELLO
+// instead. On a poor downlink one whole REPLY of that other exchange reaches
+// the TX every 3 s, and none of the RX's idle envelopes. The TX must still start over
+// by its 10 s retry.
+void test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry() {
+    Random c{300};
+    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
+    Pair p; p.connect(); p.bootRx();
+    uint32_t probeAt = 0;
+    for (unsigned i=0; !probeAt; ++i, p.time += 10) { // the TX starts its probe
+        TEST_ASSERT_LESS_THAN(300,i);
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        p.tx->takeFrame(f);
+        const uint8_t idle[6] = {15};
+        p.tx->receive(idle);
+        if (!p.tx->ready()) probeAt = p.time;
+    }
+    rebootRxDuringConfirm(p);
+    for (unsigned i=0; ; ++i) { // the RX answers the old HELLO
+        TEST_ASSERT_LESS_THAN(200,i);
+        uint8_t f[6];
+        old.poll(0); p.rx->poll(p.time);
+        if (old.takeFrame(f)) p.rx->receive(f);
+        if (p.rx->takeFrame(f)) { old.receive(f); break; }
+    }
+    // One pass of the REPLY's fragments, plus one for the pass boundary: one whole REPLY.
+    const unsigned pass = MurmurSessionFrames::fragments(2) + 1;
+    bool restarted = false;
+    unsigned delivered = 0;
+    for (; !restarted; p.time += 10) {
+        TEST_ASSERT_LESS_THAN(10500,p.time - probeAt);
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) {
+            if ((f[0] & 15) == 0 && f[2] == 1) restarted = true; // a new HELLO
+            p.rx->receive(f);
+        }
+        if (p.time % 3000 == 0) delivered = 0;
+        if (p.rx->takeFrame(f) && delivered < pass) { p.tx->receive(f); ++delivered; }
+    }
+    p.connect();
+}
+
 #if defined(MURMUR_SESSION_STANDALONE)
 extern "C" void setUp() {}
 extern "C" void tearDown() {}
@@ -623,5 +740,8 @@ int main() {
     RUN_TEST(test_restarted_probe_stops_sending_dropped_exchange);
     RUN_TEST(test_good_downlink_during_pair_wait_ends_probe);
     RUN_TEST(test_late_reply_finishes_before_retry);
+    RUN_TEST(test_stray_message_after_confirm_does_not_restart_probe);
+    RUN_TEST(test_stray_message_is_forgotten_once_the_exchange_completes);
+    RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
     return UNITY_END();
 }

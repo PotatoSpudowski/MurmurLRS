@@ -8,6 +8,7 @@ All notable changes to MurmurLRS are documented here.
 
 - Add forward secrecy ([#14](https://github.com/PotatoSpudowski/MurmurLRS/issues/14)). Each session's keys come from an ephemeral X25519 key exchange, authenticated with the binding-phrase key and combined with it. Both ends erase the ephemeral secrets once the session starts, so a binding phrase learned later does not decrypt recorded traffic. The handshake grows from 22 to 29 packets before retries.
 - Fix handshake states in which the transmitter could wait without limit for a receiver that was already in another key exchange. It now starts a new handshake.
+- Fix a reconnect that could take up to about 3 s longer than in v0.11.0: one stray handshake message no longer makes the transmitter drop a key exchange that is about to finish.
 
 ## v0.11.0 (2026-12-23)
 

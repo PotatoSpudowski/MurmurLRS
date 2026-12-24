@@ -36,11 +36,13 @@ private:
     uint8_t outgoing_[MurmurSessionFrames::WireSize] = {}, incoming_[8][6] = {}; // outgoing_: the packed message
     uint8_t id_ = 0, cursor_ = 0, fragments_ = 10, head_ = 0, count_ = 0, sparse_ = 0, idle_ = 0;
     uint8_t idleRun_ = 0; // idle envelopes since the last handshake fragment from the peer
-    // TX: since the last publish or authenticated downlink, a whole message arrived
-    // that no exchange of ours expects: after our CONFIRM, or after a second without
-    // authenticated downlink.
+    // TX: since the last publish, authenticated downlink or finished exchange, whole
+    // messages arrived that no exchange of ours expects: one after a second without
+    // authenticated downlink, or kStrayMessages after our CONFIRM.
     bool stray_ = false;
     uint8_t strayRun_ = 0; // fragments in such messages after our CONFIRM, with none of ours between
+    uint8_t strayMessages_ = 0; // such messages since our CONFIRM went out
+    static constexpr uint8_t kStrayMessages = 2;
     // Idle envelopes in a row after CONFIRM that mean the RX lost the handshake:
     // 160 ms at 200Hz with TLM 1:2, 1.3 s at 25Hz.
     static constexpr uint8_t kLostIdleRun = 16;
