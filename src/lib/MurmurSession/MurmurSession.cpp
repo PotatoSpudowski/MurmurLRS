@@ -148,6 +148,14 @@ bool MurmurSession::getKeys(uint8_t uplink[16], uint8_t downlink[16]) const
     return true;
 }
 
+bool MurmurSession::isCurrentReady(const uint8_t in[MessageSize]) const
+{
+    if (!active_) return false;
+    uint8_t ready[MessageSize];
+    message(Ready, completed_, ready);
+    return equal(ready + 34, in + 34, 16);
+}
+
 uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[MessageSize])
 {
     if (length != MessageSize || in[0] != version) return Ignored;
@@ -293,7 +301,7 @@ void MurmurSessionFrames::unpack(const uint8_t wire[50], uint8_t message[MurmurS
     }
 }
 
-static uint8_t fragments(uint8_t type)
+uint8_t MurmurSessionFrames::fragments(uint8_t type)
 {
     return type >= 1 && type <= 2 ? 7 : type >= 3 && type <= 4 ? 4 : 10;
 }

@@ -128,9 +128,15 @@ structural bounds, not measurements of device execution time.
   authentication. Sixteen idle envelopes in a row after the TX sent CONFIRM
   mean the RX lost the exchange (rebooted before CONFIRM arrived), so the TX
   starts over at once instead of waiting for the ten-second retry. A live RX
-  repeats REPLY or READY, and any of its fragments resets that run. Counter
-  exhaustion restarts negotiation and suspends application traffic. No
-  plaintext or persistent-master-key data fallback exists.
+  repeats REPLY or READY, and any of its fragments resets that run. Whole
+  messages of another exchange after CONFIRM, 32 fragments of them with none of
+  this exchange in between, mean that the RX has moved on, and the TX starts
+  over too. An RX that finished an exchange the TX had dropped repeats its READY;
+  without authenticated downlink, a READY that is not the current session's
+  starts a new exchange. If authenticated downlink still arrives on the current
+  keys when the ten-second retry is due after CONFIRM, the TX gives up that
+  exchange and resumes RC. Counter exhaustion restarts negotiation and suspends
+  application traffic. No plaintext or persistent-master-key data fallback exists.
 - RX repeats READY until authenticated uplink proves the TX received it. Repeated
   confirmations never reinstall keys. HELLO replies are limited to one in 16
   downlink opportunities while the RX has recent authenticated traffic.
