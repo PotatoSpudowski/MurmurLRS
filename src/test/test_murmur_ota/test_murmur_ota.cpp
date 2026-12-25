@@ -535,6 +535,23 @@ void test_acquisition_revisits_epochs_after_nonce_phase_recovers()
     }
 }
 
+// A Wide packet does not say which switch it carries, that follows from the slot it was sent in.
+static void checkSwitch(uint8_t slot)
+{
+    uint32_t sent[CRSF_NUM_CHANNELS], received[CRSF_NUM_CHANNELS] = {};
+    for (unsigned i = 0; i < CRSF_NUM_CHANNELS; ++i) sent[i] = CRSF_CHANNEL_VALUE_1000 + 100 * i;
+    linkStats.uplink_TX_Power = 3;
+    OTA_Packet_s packet{};
+    const uint8_t receiverSlot = OtaNonce;
+    OtaNonce = slot;
+    OtaPackChannelData(&packet, sent, false);
+    OtaNonce = receiverSlot;
+    OtaUnpackChannelData(&packet, received);
+    for (unsigned i = 5; i < 12; ++i)
+        if (received[i]) TEST_ASSERT_UINT32_WITHIN(25, sent[i], received[i]);
+    TEST_ASSERT_EQUAL_UINT8(3, linkStats.uplink_TX_Power);
+}
+
 void test_learned_nonce_offset_remains_fast_across_wrap()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
@@ -546,6 +563,7 @@ void test_learned_nonce_offset_remains_fast_across_wrap()
             if (counter >= 255) {
                 TEST_ASSERT_TRUE(accepted);
                 TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
+                if (size == OTA4_PACKET_SIZE) checkSwitch(counter);
             }
         }
         // A later clock correction may remove the one-slot offset.
@@ -555,6 +573,7 @@ void test_learned_nonce_offset_remains_fast_across_wrap()
             recovered |= receivePeer(counter, size);
         }
         TEST_ASSERT_TRUE(recovered);
+        if (size == OTA4_PACKET_SIZE) checkSwitch(OtaNonce);
     }
 }
 
