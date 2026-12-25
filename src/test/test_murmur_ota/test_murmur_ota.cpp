@@ -340,16 +340,23 @@ void test_repeated_slot_and_backwards_sync_use_distinct_nonces()
 
 void test_handshake_through_production_ota_hooks()
 {
+    // Every pass is a reboot of both ends: the same PSK, new random values.
+    uint8_t localRandom=10, peerRandom=60, used[8][16];
+    unsigned usedCount=0;
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
         for (bool localTx : {false,true}) {
             OtaUpdateSerializers(smWideOr8ch,size);
-            uint8_t localRandom=10, peerRandom=60, master[16], message[50];
+            uint8_t master[16], message[MurmurSession::MessageSize];
             MurmurInit(localTx,fixtureRandom,&localRandom);
             MurmurGetEncKey(master);
             MurmurSession peer(!localTx,master,fixtureRandom,&peerRandom);
             MurmurSessionFrames frames;
             unsigned changes=0; // MurmurSessionChanged() fires once when the session becomes ready
-            if (!localTx) { peer.start(message); frames.queue(message); }
+            if (!localTx) {
+                // A TX computes its key pair before its first HELLO.
+                while (peer.start(message)==MurmurSession::Busy) peer.work(0xFFFF,message);
+                frames.queue(message);
+            }
             for (unsigned step=0; step<1000; ++step) {
                 OtaNonce=step;
                 MurmurTrackNonce();
@@ -360,10 +367,13 @@ void test_handshake_through_production_ota_hooks()
                     OtaGeneratePacketCrc(&packet);
                     TEST_ASSERT_EQUAL(PACKET_TYPE_SESSION,packet.std.type);
                     if (step%7 && frames.receive(reinterpret_cast<uint8_t *>(&packet)+1,6,message)) {
-                        uint8_t reply[50];
+                        uint8_t reply[MurmurSession::MessageSize];
                         if (peer.receiveFramed(message,reply) & MurmurSession::Send) frames.queue(reply);
                     }
                 }
+                // The peer's key pair and shared secret, as its main loop would compute them.
+                uint8_t done[MurmurSession::MessageSize];
+                if (peer.work(0xFFFF,done) & MurmurSession::Send) frames.queue(done);
                 uint8_t frame[6];
                 if (frames.next(frame)) {
                     packet={}; packet.std.type=PACKET_TYPE_SESSION;
@@ -380,6 +390,11 @@ void test_handshake_through_production_ota_hooks()
             TEST_ASSERT_FALSE(MurmurSessionChanged());
             uint8_t up[16], down[16];
             peer.getKeys(up,down);
+            // Counters start again in every session, so no two sessions may share a key.
+            for (const uint8_t *key : {up,down}) {
+                for (unsigned i=0; i<usedCount; ++i) TEST_ASSERT_NOT_EQUAL(0,memcmp(used[i],key,16));
+                memcpy(used[usedCount++],key,16);
+            }
             OTA_Packet_s data{};
             data.std.type=PACKET_TYPE_DATA;
             const unsigned payload=(size==OTA4_PACKET_SIZE ? OTA4_CRC_CALC_LEN : OTA8_CRC_CALC_LEN)-1;

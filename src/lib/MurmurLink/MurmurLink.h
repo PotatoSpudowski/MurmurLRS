@@ -18,6 +18,11 @@ public:
     bool ICACHE_RAM_ATTR ready() const;
     bool ICACHE_RAM_ATTR hasAuthenticatedData() const;
     void ICACHE_RAM_ATTR requestRestart();
+#if defined(TARGET_NATIVE)
+    // Host builds (tests, simulator) give each poll a fixed amount of X25519 work,
+    // in field multiplications, in place of a time slice. 0xFFFF: finish it at once.
+    void setWorkPerPoll(uint16_t ops) { workOps_ = ops; }
+#endif
 private:
     MurmurSession session_;
     MurmurSessionFrames assembler_;
@@ -26,16 +31,18 @@ private:
     bool tx_, started_ = false;
     bool haveData_ = false, healthy_ = false, ready_ = false, goodData_ = false, restart_ = false;
     bool probing_ = false; // TX: new handshake pending while the current keys stay in use
-    bool noEntropy_ = false; // TX: the last start got no challenge; retry after 10 s
+    bool noEntropy_ = false; // TX: the last start got no key pair; retry after 10 s
     bool output_ = false;
-    uint8_t outgoing_[50] = {}, incoming_[8][6] = {}; // outgoing_ holds the packed message
+    uint8_t outgoing_[MurmurSessionFrames::WireSize] = {}, incoming_[8][6] = {}; // outgoing_: the packed message
     uint8_t id_ = 0, cursor_ = 0, fragments_ = 10, head_ = 0, count_ = 0, sparse_ = 0, idle_ = 0;
     uint8_t idleRun_ = 0; // idle envelopes since the last handshake fragment from the peer
-    // TX: since the last publish or authenticated downlink, a whole message arrived
-    // that no exchange of ours expects: after our CONFIRM, or after a second without
-    // authenticated downlink.
+    // TX: since the last publish, authenticated downlink or finished exchange, whole
+    // messages arrived that no exchange of ours expects: one after a second without
+    // authenticated downlink, or kStrayMessages after our CONFIRM.
     bool stray_ = false;
     uint8_t strayRun_ = 0; // fragments in such messages after our CONFIRM, with none of ours between
+    uint8_t strayMessages_ = 0; // such messages since our CONFIRM went out
+    static constexpr uint8_t kStrayMessages = 2;
     // Idle envelopes in a row after CONFIRM that mean the RX lost the handshake:
     // 160 ms at 200Hz with TLM 1:2, 1.3 s at 25Hz.
     static constexpr uint8_t kLostIdleRun = 16;
@@ -43,12 +50,31 @@ private:
     // when no message of ours came between them. Twice the idle run, because our own
     // messages may be arriving in pieces meanwhile.
     static constexpr uint8_t kLostStrayRun = 32;
+    // TX: time CONFIRM and READY get before the 10 s retry once the RX answers a
+    // HELLO, however long the HELLO took. Both cross several times in 3 s at 25Hz.
+    static constexpr uint32_t kConfirmWindow = 3000;
     uint32_t lastGood_ = 0, lastStart_ = 0;
-    void publish(const uint8_t message[50]);
+    // TX: a probe is due but its key pair is still being computed. It stays due,
+    // and the exchange the probe replaces is no longer sent.
+    bool pairWait_ = false;
+    // X25519 work per loop: about 0.2 ms, one ladder step at a time (one step takes
+    // about that long on ESP8285 at 160 MHz, a fraction of it on ESP32).
+    static constexpr uint16_t kSliceOps = 10;
+    static constexpr uint32_t kSliceUs = 200;
+#if defined(TARGET_NATIVE)
+#if !defined(MURMUR_NATIVE_WORK_PER_POLL)
+#define MURMUR_NATIVE_WORK_PER_POLL 0xFFFF // a simulator may model a slower CPU
+#endif
+    uint16_t workOps_ = MURMUR_NATIVE_WORK_PER_POLL;
+#endif
+    uint8_t work(uint8_t out[MurmurSession::MessageSize]);
+    void apply(uint8_t result, const uint8_t out[MurmurSession::MessageSize], uint32_t now);
+    void publish(const uint8_t message[MurmurSession::MessageSize]);
 };
 
 // Seed once at the very beginning of setup, before ADC, WiFi and devices init.
-// Challenge generation thereafter uses a boot-seeded HMAC counter PRF.
+// Random values thereafter come from a boot-seeded HMAC PRF that replaces its
+// seed with every output.
 void MurmurEntropyInit();
 bool MurmurRandom(void *, uint8_t out[16]);
 #endif

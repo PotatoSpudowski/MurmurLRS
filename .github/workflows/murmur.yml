@@ -45,6 +45,7 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
             -Ilib/MurmurSession -I.pio/libdeps/native_murmur/Unity/src \
             test/test_murmur_session/test_session.cpp lib/MurmurSession/MurmurSession.cpp \
+            lib/MurmurSession/MurmurX25519.cpp \
             lib/MurmurSession/vendor/SHA256.cpp lib/MurmurSession/vendor/Hash.cpp \
             lib/MurmurSession/vendor/Crypto.cpp .pio/libdeps/native_murmur/Unity/src/unity.c \
             -o /tmp/murmur-session-tests
@@ -53,7 +54,8 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
             -Iinclude -Ilib/MurmurLink -Ilib/MurmurSession -I.pio/libdeps/native_murmur/Unity/src \
             test/test_murmur_link/test_link.cpp lib/MurmurLink/MurmurLink.cpp \
-            lib/MurmurSession/MurmurSession.cpp lib/MurmurSession/vendor/SHA256.cpp \
+            lib/MurmurSession/MurmurSession.cpp lib/MurmurSession/MurmurX25519.cpp \
+            lib/MurmurSession/vendor/SHA256.cpp \
             lib/MurmurSession/vendor/Hash.cpp lib/MurmurSession/vendor/Crypto.cpp \
             .pio/libdeps/native_murmur/Unity/src/unity.c -o /tmp/murmur-link-tests
           /tmp/murmur-link-tests

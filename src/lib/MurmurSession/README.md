@@ -1,9 +1,12 @@
 # Authenticated session core
 
 This module implements the authenticated handshake and message framing used by
-[MurmurLink](../MurmurLink/) and the firmware's OTA callbacks. TX/RX install
-separate traffic keys only after confirming fresh challenges. Hardware entropy
-is collected at boot; handshake cryptography runs in the main loop.
+[MurmurLink](../MurmurLink/) and the firmware's OTA callbacks. Each handshake is
+an ephemeral X25519 key exchange authenticated with the pair's pre-shared key
+(PSK). TX/RX install separate traffic keys, derived from the X25519 shared
+secret and the PSK, only after both have proven the exchange, and then erase
+everything the keys were derived from. Hardware entropy is collected at boot;
+handshake cryptography runs in the main loop.
 
 ## Threat model and prerequisites
 
@@ -15,35 +18,80 @@ message retransmission must not reset packet counters or reinstall old keys.
 
 The protocol authenticates possession of the pair's PSK, not a device identity.
 Sharing a PSK with other devices makes those devices equally trusted. It does not
-protect against PSK/flash extraction, a compromised endpoint, weak phrases,
-traffic analysis, jamming, or resource exhaustion by a nearby transmitter. It
-has **no forward secrecy**: captured challenges plus a later PSK compromise are
-sufficient to derive past traffic keys. The protocol has not undergone external
-security review and is not a standardized key exchange.
+protect against a compromised endpoint, weak phrases, traffic analysis,
+jamming, or resource exhaustion by a nearby transmitter. Whoever extracts the
+PSK or the flash can impersonate either side from then on, but cannot recover
+the traffic keys of completed exchanges (see Forward secrecy). The protocol has
+not undergone external security review and is not a standardized key exchange.
 
-## Version 1 messages
+## Forward secrecy
 
-All messages are exactly 50 bytes, with explicit byte serialization:
+Each exchange uses fresh X25519 key pairs ([RFC 7748](https://www.rfc-editor.org/rfc/rfc7748)).
+Traffic keys come from the X25519 shared secret and the PSK together, so a
+recorded handshake plus the PSK learned later is not enough to recover them:
+that also takes one of the two ephemeral secrets, which exist only in RAM and
+are erased when the exchange completes. What remains afterwards is public (both
+public keys) or in use (the session's traffic keys).
+
+Limits:
+
+- The traffic keys of the session in use stay in RAM until the next exchange
+  replaces them or the device powers off. Reading a powered device's RAM
+  exposes the current session, and also the next one: each side computes the
+  key pair for its next exchange in advance.
+- The RX answers every HELLO with the same key pair until an exchange
+  completes, and the TX keeps its key pair for one attempt. Until then that
+  secret is in RAM, but no traffic uses keys derived from it.
+- Authentication is by PSK. Whoever holds the PSK during an exchange can take
+  part in it as either side, and so read or forge that session's traffic.
+  Listening alone does not reveal the keys, even with the PSK.
+- Ephemeral secrets come from the boot-seeded generator (see Boot entropy). A
+  predictable seed makes them predictable.
+- X25519 is not quantum-resistant. A future quantum computer could solve
+  recorded key exchanges, but the keys would still depend on the PSK.
+
+## Version 2 messages
+
+All messages are exactly 86 bytes, with explicit byte serialization:
 
 ```
-byte 0       version = 1
+byte 0       version = 2
 byte 1       type: HELLO=1, REPLY=2, CONFIRM=3, READY=4
-bytes 2..17  TX challenge (16 bytes)
-bytes 18..33 RX challenge (16 bytes; zero in HELLO only)
-bytes 34..49 first 16 bytes of the HMAC-SHA-256 tag
+bytes 2..33  TX X25519 public key (32 bytes)
+bytes 34..65 RX X25519 public key (32 bytes; zero in HELLO only)
+bytes 66..69 reply number (little-endian; zero in HELLO only)
+bytes 70..85 first 16 bytes of the HMAC-SHA-256 tag
 ```
 
-The tag input is ASCII `MurmurLRS/session-auth/v1` (without a terminating NUL),
-followed by bytes 0..33. The HMAC key is the PSK. Version, role/message type, and
-both challenges are authenticated. Unsupported versions, wrong message types,
+Bytes 2..69 identify an exchange. The tag input is ASCII
+`MurmurLRS/session-auth/v2` (without a terminating NUL), followed by bytes
+0..69. The HMAC key is the PSK. Version, role/message type, both public keys and
+the reply number are authenticated. Unsupported versions, wrong message types,
 wrong lengths, and invalid tags do not change handshake state. Tag comparison
-uses the vendored constant-time comparison routine.
+uses the vendored constant-time comparison routine. Version 2 replaces version 1
+without negotiation, so there is no older version to fall back to, and both
+ends need firmware with the same version.
 
-1. TX draws a fresh challenge and sends HELLO.
-2. RX verifies HELLO, draws a fresh challenge, and sends REPLY with both values.
-3. TX verifies REPLY against its pending challenge and sends CONFIRM.
-4. RX verifies CONFIRM against its pending pair, installs keys once, and sends
-   READY. TX installs keys once after verifying READY for that same pair.
+1. TX sends HELLO with the public key of a key pair used for this exchange only.
+2. RX verifies HELLO and sends REPLY with both public keys and a reply number.
+   It answers every HELLO with the same key pair until an exchange completes, so
+   repeated or replayed HELLOs cost no new key pair, and it starts computing the
+   shared secret with the TX's key right away. Each new exchange it answers with
+   that key pair gets the next reply number, so a replayed HELLO of an exchange
+   the TX gave up on starts a different exchange, which the recorded CONFIRM of
+   the old one cannot complete.
+3. TX verifies REPLY against its pending public key, sends CONFIRM, and starts
+   computing the shared secret.
+4. RX verifies CONFIRM against its pending exchange, installs keys once, and
+   sends READY. TX installs keys once after verifying READY for that same exchange.
+
+A confirmation that arrives while its shared secret is still being computed
+waits for it (`Busy`); `work()` then activates the exchange with the same
+results `receive()` would have given. Until it does, HELLOs are ignored and no
+CONFIRM for another exchange is accepted, so nothing can take the place of a
+confirmed exchange. All-zero public keys are rejected.
+A low-order public key, which only a PSK holder can authenticate, gives an
+all-zero shared secret, and that exchange never activates.
 
 Lost messages are handled by retries of the same exchange. An RX that receives a
 repeated CONFIRM for its current session re-sends READY without an `Activated`
@@ -63,32 +111,36 @@ The adapter implements peer-restart detection and retry timeouts as described be
 Use RFC 5869 HKDF-SHA-256:
 
 ```
-salt = TX challenge || RX challenge
-IKM = PSK
-uplink key   = HKDF(salt, IKM, "MurmurLRS/session-key/v1/uplink",   32)[0:16]
-downlink key = HKDF(salt, IKM, "MurmurLRS/session-key/v1/downlink", 32)[0:16]
+salt = TX public key || RX public key || reply number (68 bytes)
+IKM = X25519 shared secret || PSK
+uplink key   = HKDF(salt, IKM, "MurmurLRS/session-key/v2/uplink",   32)[0:16]
+downlink key = HKDF(salt, IKM, "MurmurLRS/session-key/v2/downlink", 32)[0:16]
 ```
 
 The implementation supports one 32-byte expand block. Traffic directions use
-different keys. Challenges are public; the secret PSK supplies key entropy.
-RFC 4231 HMAC vectors, RFC 5869 HKDF vectors, and independent Python message/key
-vectors test the implementation. SHA-256/HMAC is vendored from a pinned revision
-of rweather's Arduino Crypto library; see [vendor/README.md](vendor/README.md).
+different keys. Public keys are public; the shared secret and the PSK supply
+key entropy. With the PSK in the IKM, the keys are never weaker than version 1's,
+which came from the PSK alone. RFC 7748 X25519 vectors, RFC 4231 HMAC vectors,
+RFC 5869 HKDF vectors, and independent Python message/key vectors test the
+implementation. SHA-256/HMAC is vendored from a pinned revision of rweather's
+Arduino Crypto library and the X25519 field arithmetic from a fiat-crypto
+release; see [vendor/README.md](vendor/README.md).
 
 ## Framing and cost
 
 Each fragment is six bytes: four bits of transfer ID, four bits of fragment
 index, then five message bytes. The wire leaves out transcript bytes the
-receiver already holds: the zero RX challenge in HELLO, the TX's own challenge
-in REPLY, and both challenges in CONFIRM and READY. HELLO and REPLY take seven
-fragments (version, type, one 16-byte challenge, tag), CONFIRM and READY four
-(version, type, tag), so the four-message handshake requires at least 22 radio
-packets, before retries and other RF traffic. Fragment 0 carries the type,
-which sets the fragment count. Any other type is sent whole in ten fragments.
+receiver already holds: the zero RX public key and reply number in HELLO, the
+TX's own public key in REPLY, and the whole exchange in CONFIRM and READY.
+HELLO takes ten fragments (version, type, public key, tag), REPLY eleven (the
+same plus the reply number), CONFIRM and READY four (version, type, tag), so the
+four-message handshake requires at least 29 radio packets (22 in version 1),
+before retries and other RF traffic. Fragment 0 carries the type, which sets the
+fragment count. Any other type is sent whole in ten fragments.
 This fits the six-byte standard payload and also fits the full-resolution
 payload without growing OTA packet sizes. On the radio link the transfer ID is
-four bits of the message's random bytes, so a message sent again keeps its ID;
-it is an assembly aid, not an authentication or replay mechanism.
+four bits of the message's tag, so a message sent again keeps its ID; it is an
+assembly aid, not an authentication or replay mechanism.
 
 Assembly uses two fixed slots, so frames of another message do not discard the
 one in progress. Each slot keeps up to two copies of every fragment and uses the
@@ -97,15 +149,64 @@ duplicates ignored. Retransmitting the same message retains its transfer ID and
 send position so repeated HELLOs cannot continually restart a pending response.
 Fragment assembly alone never authenticates a message; the caller must pass the
 complete result through `MurmurSession::receiveFramed()`, which fills the
-omitted bytes from the receiver's own pending or completed challenges and then
-runs the same checks as `receive()`. The HMAC tag still covers all 34
-transcript bytes, so a filled-in challenge the sender did not use fails exactly
-as a wrong challenge on the wire would.
+omitted bytes from the receiver's own pending or completed exchange and then
+runs the same checks as `receive()`. The HMAC tag still covers all 70
+transcript bytes, so a filled-in public key or reply number the sender did not
+use fails exactly as a wrong one on the wire would.
 
-There is no heap allocation. The tests bound a session object to less than 256
-bytes and a bidirectional frame object to less than 128 bytes. Cryptography runs
-when processing complete handshake messages, not on each data packet. These are
-structural bounds, not measurements of device execution time.
+There is no heap allocation. The tests bound a session object to less than 768
+bytes and a bidirectional frame object to less than 352 bytes. Cryptography runs
+when processing complete handshake messages and in `work()`, not on each data
+packet.
+
+## Key exchange computation
+
+X25519 uses the field arithmetic of [fiat-crypto](https://github.com/mit-plv/fiat-crypto)
+(generated from formally verified code, 32-bit C, vendored unmodified in
+`vendor/fiat`) and the Montgomery ladder of RFC 7748 with a constant-time
+conditional swap. Neither the sequence of field operations nor any memory
+address depends on secret data; the final inversion uses the fixed public
+exponent p - 2. The source has no branch on secret data either, but compiled
+code can: ESP8285 has no carry flag, so its compiler turns each 64-bit carry into
+a short branch, and the run time varies slightly with the data. The secrets are
+ephemeral, so there is no long-term X25519 key to measure this way.
+
+One scalar multiplication takes 3,057 field multiplications or squarings in
+509 steps of at most 10. `MurmurSession::work()` runs as many as it is given,
+and MurmurLink gives it about 0.2 ms per main-loop pass (at least one step), so
+serial output, failsafe and connection checks keep running while a key is
+computed. RC output to a CRSF flight controller is sent from the timer
+interrupt and does not wait for it. Each side computes two scalar
+multiplications per exchange: its key pair, in advance, and the shared secret,
+which the RX starts as soon as it answers a HELLO and the TX as soon as it
+receives REPLY. Both mostly overlap the radio transfer of the messages.
+
+The handshake takes longer than version 1 mostly because its messages carry
+32-byte public keys. Median extra time to recover from a reboot of either end,
+in a simulated link that loses packets in both directions:
+
+| Packet loss | 200 and 333 Hz | 50 Hz | 25 Hz |
+| --- | --- | --- | --- |
+| 5% | 0.1 s | 0.4 to 0.7 s | 0.7 to 1.1 s |
+| 20% | 0.1 to 0.2 s | 0.7 to 1.3 s | 2.0 to 3.2 s |
+
+The RX drops a connection it has not confirmed yet after 2.5 s without SYNC at
+50 Hz and 4 s at 25 Hz. With heavy loss the longer handshake more often outlasts
+that, and the RX has to find the TX again.
+
+Estimated from instruction counts, not measured on hardware: about 60-90 ms per
+scalar multiplication on ESP8285 at 160 MHz (it has no instruction for the high
+half of a 32x32-bit product), about 10 ms on ESP32. A real
+`Unified_ESP8285_2400_RX` build grows by 9.7 KB of flash and 560 bytes of static
+RAM; IRAM use is unchanged because the code runs from flash, in the main loop
+only. The X25519 call chain needs about 0.8 KB of stack.
+
+When an exchange activates, the ephemeral secret, the peer's public key and the
+shared secret are erased. Field temporaries are erased after every step, and
+the X25519 state after each computation, together with 1 KB of stack below it,
+where the field arithmetic leaves copies of its last values. That makes the
+deepest main-loop call chain about 1.3 KB. The random generator replaces its own
+state with every output (see Boot entropy).
 
 ## Firmware integration
 
@@ -120,6 +221,10 @@ structural bounds, not measurements of device execution time.
   HMAC/HKDF runs outside the shared critical section. Key publication, counters,
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
 - TX starts at boot and retries every ten seconds until an attempt completes.
+  Once the RX answers a HELLO, CONFIRM and READY get at least three seconds
+  before that retry, even when the HELLO took most of the ten: after a TX reboot
+  at 25Hz, the RX needs seconds to resync before it hears anything. Only the
+  first REPLY to a HELLO moves the retry, so repeated ones cannot hold it off.
   Losing the downlink does not end a session: like stock ELRS, the TX keeps
   sending RC. When the RX reports having no keys (an idle session envelope
   and no accepted encrypted downlink for one second, e.g. after an RX reboot),
@@ -137,6 +242,12 @@ structural bounds, not measurements of device execution time.
   keys when the ten-second retry is due after CONFIRM, the TX gives up that
   exchange and resumes RC. Counter exhaustion restarts negotiation and suspends
   application traffic. No plaintext or persistent-master-key data fallback exists.
+- Every loop gives pending X25519 work about 0.2 ms. A TX exchange sends HELLO
+  once its key pair is computed; a probe keeps the current keys and RC, and
+  its probe state, while it waits. A probe that starts over has dropped its
+  previous exchange, so it stops sending that exchange's messages at once: an
+  RX that completed it would switch to keys the TX no longer has. Authenticated
+  downlink while it waits ends the probe.
 - RX repeats READY until authenticated uplink proves the TX received it. Repeated
   confirmations never reinstall keys. HELLO replies are limited to one in 16
   downlink opportunities while the RX has recent authenticated traffic.
@@ -165,11 +276,15 @@ before device/ADC/WiFi initialization. ESP8266 temporarily wakes the WiFi RF
 subsystem in station mode without joining a network, samples `ESP.random()`, and
 turns WiFi off. This operation occurs at the start of `setup()`.
 
-Subsequent challenges are the first 16 bytes of
-`HMAC-SHA256(seed, "MurmurLRS/challenge/v1" || LE64(counter))`, with the counter
-starting at one and failing closed on exhaustion. Seed material stays in RAM.
-Zero/repeating-word seeds and failed initialization block challenge generation;
-these checks are not entropy certification. No UID, timestamp, RSSI, or test RNG
+Each 16-byte output is the first half of
+`HMAC-SHA256(seed, "MurmurLRS/random/v2/output" || LE64(counter))`, with the
+counter starting at one and failing closed on exhaustion. The seed is then
+replaced by `HMAC-SHA256(seed, "MurmurLRS/random/v2/next-seed" || LE64(counter))`
+(fast key erasure), so RAM read later cannot reproduce earlier outputs, which
+include past ephemeral secrets. Seed material stays in RAM.
+Zero/repeating-word seeds and failed initialization block key generation, and a
+key pair that repeats the last session's is refused; these checks are not
+entropy certification. No UID, timestamp, RSSI, or test RNG
 is used as firmware entropy. Freshness across boots depends on the SDK entropy
 source operating correctly on the target hardware.
 
@@ -210,12 +325,12 @@ test fixtures, never deployment credentials.
 ## On-device validation
 
 Native tests exercise the production OTA wrappers and recovery adapter; firmware
-builds check compilation and size. On-device entropy behavior, RF timing, packet
-loss, independent power cycles, and failsafe recovery still require measurements
-on the intended hardware. The short data tags, the equally short SYNC tag (a
-master-key tag in place of the stock CRC, which a verbatim replay of a genuine
-SYNC still passes), denial of service exposure, and lack of forward secrecy
-remain protocol limitations.
+builds check compilation and size. On-device entropy behavior, X25519 timing,
+RF timing, packet loss, independent power cycles, and failsafe recovery still
+require measurements on the intended hardware. The short data tags, the equally
+short SYNC tag (a master-key tag in place of the stock CRC, which a verbatim
+replay of a genuine SYNC still passes), and denial of service exposure remain
+protocol limitations.
 
 ## Tests
 
@@ -255,11 +370,20 @@ Coverage includes both reboot directions, full recorded-transcript replay,
 wrong PSKs, reflection, mutation of every byte of every message, entropy failure,
 key agreement and direction separation, preserved active keys during negotiation,
 loss of READY, duplicate activation prevention, fragment loss, reordering,
-conflicting duplicates, and transfer-ID wrap. CI additionally runs AddressSanitizer
+conflicting duplicates, and transfer-ID wrap. Key exchange tests add the RFC 7748
+vectors (including 1,000 iterations), low-order public keys, a new key pair for
+every exchange, confirmations that wait for the shared secret, replayed HELLOs
+and other confirmations during that wait, a replayed HELLO and CONFIRM of an
+abandoned exchange, sliced work in the session and the link adapter, and a scan
+of both session objects after activation for any eight bytes in a row of the
+ephemeral or shared secrets. Link adapter tests cover a probe that starts over
+while its key pair is computed, and a REPLY that arrives just before the
+ten-second retry. CI additionally runs AddressSanitizer
 and UndefinedBehaviorSanitizer on the core and recovery adapter. The separate
 `test_murmur_ota` suite drives the production CRC/AEAD and session mailbox hooks.
 
 References: [RFC 4231](https://www.rfc-editor.org/rfc/rfc4231),
 [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869),
+[RFC 7748](https://www.rfc-editor.org/rfc/rfc7748),
 [Espressif RNG prerequisites](https://docs.espressif.com/projects/esp-idf/en/v4.4.5/esp32/api-reference/system/random.html),
 [ESP8266 RNG implementation](https://github.com/esp8266/Arduino/blob/3.1.2/cores/esp8266/Esp.cpp).
