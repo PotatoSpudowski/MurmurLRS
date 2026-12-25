@@ -1114,6 +1114,13 @@ static void ICACHE_RAM_ATTR updateSwitchModePendingFromOta(uint8_t newSwitchMode
         return;
     }
 
+#if defined(MURMUR_ENCRYPT)
+    // The switch is decided and only waits for loop(). Another SYNC can arrive first, for
+    // example while murmurSaveTentative() waits for the slot to end. Don't ask for a new confirm.
+    if (SwitchModePending == newSwitchMode + 1)
+        return;
+#endif
+
     // One is added to the mode because SwitchModePending==0 means no switch pending
     // and that's also a valid switch mode. The 1 is removed when this is handled.
     // A negative SwitchModePending means not to switch yet
