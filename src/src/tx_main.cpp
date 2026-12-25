@@ -601,6 +601,14 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
 
   const bool isTlmDisarmed = config.GetTlm() == TLM_RATIO_DISARMED;
   uint32_t SyncInterval = (connectionState == connected && !isTlmDisarmed) ? ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalConnected : ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected;
+#if defined(MURMUR_ENCRYPT)
+  // A receiver that restarted in flight can only join on a SYNC. The link counts as lost after five
+  // missing telemetry packets. Don't wait that long, send SYNC often as soon as one is overdue. But
+  // not during a telemetry boost: the next SYNC ends it, and at 1:2 a lost link is noticed soon.
+  if (syncTelemBoostState == stbIdle &&
+    now - LastTLMpacketRecv_Ms > (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval * 3 / 2000U)
+    SyncInterval = ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected;
+#endif
   bool skipSync = InBindingMode ||
     // TLM_RATIO_DISARMED keeps sending sync packets even when armed until the RX stops sending telemetry and the TLM=Off has taken effect
     (isTlmDisarmed && isArmed && (ExpressLRS_currTlmDenom == 1));
