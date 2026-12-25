@@ -857,6 +857,8 @@ void ICACHE_RAM_ATTR HWtimerCallbackTock()
 }
 
 #if defined(MURMUR_ENCRYPT)
+static volatile bool murmurSavedAhead; // the saved rate was only announced, the TX has not been heard there yet
+static bool murmurSavedTooLate; // the TX did not turn up on such a rate in time, so don't save ahead again
 static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResyncCounter()
 static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, other rate the TX may be on
 static bool murmurAltIsOld; // the other rate is the one we came from, not one a SYNC moved us to
@@ -1000,6 +1002,9 @@ void ICACHE_RAM_ATTR TentativeConnection(unsigned long now)
 
     // Use this rate as the initial rate next time if we connected on it
     config.SetRateInitialIdx(ExpressLRS_nextAirRateIndex);
+#if defined(MURMUR_ENCRYPT)
+    murmurSavedAhead = ExpressLRS_nextAirRateIndex != ExpressLRS_currAirRate_Modparams->index;
+#endif
     // And stop counting toward binding mode
     if (config.GetPowerOnCounter() != 0)
     {
@@ -1889,9 +1894,14 @@ static void cycleRfMode(unsigned long now)
     if (LockRFmode && connectionState == disconnected)
     {
         const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
-        const uint32_t wait = murmurAltIsOld && rate == murmurAltRate
+        // After a change, the TX sends one SYNC per hop cycle. If one and a half cycles on a rate that it
+        // has only announced so far bring none, it has probably gone back.
+        const uint32_t noAnswer = cycleInterval * 3 / 2;
+        const bool isOldRate = murmurSavedAhead ? rate == murmurLockedRate : murmurAltIsOld && rate == murmurAltRate;
+        const uint32_t wait = isOldRate
             ? cycleInterval + ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected
-            : std::max(4 * cycleInterval, murmurMinRateWait);
+            : std::max(murmurSavedAhead ? noAnswer : 4 * cycleInterval, murmurMinRateWait);
+        const uint32_t waited = now - murmurAltSince;
         // Its own timer, restarted on every rate change: tentative connections and
         // aborted syncs restart RFmodeLastCycled, so that one could never run out.
         if (rate != murmurSeenRate)
@@ -1903,8 +1913,23 @@ static void cycleRfMode(unsigned long now)
                 murmurAltRate = rate;
                 murmurAltIsOld = false;
             }
+            return;
         }
-        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > wait)
+        // The TX is there within 0.3s and sends a SYNC at once. If a slow save makes us miss that one, the
+        // next takes a whole hop cycle, so from now on save on the new link again.
+        if (murmurSavedAhead && waited > 300)
+            murmurSavedTooLate = true;
+        if (murmurSavedAhead && waited > std::max(noAnswer, (uint32_t)1000))
+        {
+            // The TX does not answer on the new rate. Next time, start on the one that worked.
+            // A TX that has just arrived sends SYNC once per cycle, this is halfway between two of them.
+            config.SetRateInitialIdx(murmurLockedRate);
+            if (!murmurSavedAhead) // it did just now, in the radio's interrupt
+                config.SetRateInitialIdx(ExpressLRS_nextAirRateIndex);
+            else if (config.IsModified())
+                return; // save it first: the time on the other rate is only just enough for one SYNC
+        }
+        if (murmurAltRate != murmurLockedRate && waited > wait)
         {
             murmurSeenRate = rate == murmurLockedRate ? murmurAltRate : murmurLockedRate;
             murmurAltSince = now;
@@ -2291,10 +2316,29 @@ static bool murmurSaveTentative()
     hwTimer::resume(); // will throw that tock immediately
     return true;
 }
+
+// The TX has announced another rate. Save it before the change, while the TX still announces it and
+// there is nothing else to hear: a receiver that loses power before the save starts on the old rate and
+// has to search. The save, about 35ms on an ESP8285, has to end before the TX changes, 90ms after its
+// first announcement. So that one must not be lost: 99 of the last 100 packets allow for one loss.
+// Otherwise, also right after connecting or once a save has taken too long, save on the new link.
+static bool murmurCanSaveAhead()
+{
+    return LockRFmode && connectionState == connected && !murmurSavedTooLate && LQCalc.getLQRaw() >= 99
+        && ExpressLRS_nextAirRateIndex != ExpressLRS_currAirRate_Modparams->index
+        && ExpressLRS_nextAirRateIndex != config.GetRateInitialIdx();
+}
 #endif
 
 static void CheckConfigChangePending()
 {
+#if defined(MURMUR_ENCRYPT)
+    if (murmurCanSaveAhead())
+    {
+        config.SetRateInitialIdx(ExpressLRS_nextAirRateIndex);
+        murmurSavedAhead = true;
+    }
+#endif
     if (config.IsModified() && !InBindingMode && connectionState < NO_CONFIG_SAVE_STATES)
     {
 #if defined(MURMUR_ENCRYPT)
@@ -2468,7 +2512,11 @@ void loop()
         return;
     }
 
-    if ((connectionState != disconnected) && (ExpressLRS_currAirRate_Modparams->index != ExpressLRS_nextAirRateIndex)) // forced change
+    if ((connectionState != disconnected) && (ExpressLRS_currAirRate_Modparams->index != ExpressLRS_nextAirRateIndex) // forced change
+#if defined(MURMUR_ENCRYPT)
+        && !murmurCanSaveAhead() // CheckConfigChangePending() does this change
+#endif
+        )
     {
         DBGLN("Req air rate change %u->%u", ExpressLRS_currAirRate_Modparams->index, ExpressLRS_nextAirRateIndex);
         LostConnection(true);
