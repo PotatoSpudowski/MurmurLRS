@@ -885,6 +885,39 @@ static bool ICACHE_RAM_ATTR murmurLinkProven(uint32_t now)
     return connectionState != disconnected && MurmurNonceAligned() && now - LastValidPacket < 500;
 }
 
+// Some rates have the same modulation, for example 200Hz and 50Hz DVDA. After a change between two
+// of them we can still hear the TX on the old rate, where it goes on announcing the change for up to
+// 120ms. Don't take such a SYNC for one of the new rate: when the TX changes, its nonce and its
+// hopping start again at 0. Until then both go on from the first announcement.
+static bool ICACHE_RAM_ATTR murmurOldRateSync(uint8_t rateIdx, OTA_Sync_s const * const otaSync)
+{
+    static uint32_t announcedMicros;
+    static const expresslrs_mod_settings_s *oldRate; // nullptr: no change announced
+    static uint8_t announcedNonce, announcedFhss;
+
+    const uint32_t now = micros();
+    if (rateIdx != ExpressLRS_currAirRate_Modparams->index)
+    {
+        // If the SYNC does not fit our own count, the TX is on that rate already
+        const bool inStep = connectionState == connected
+            && otaSync->nonce == OtaNonce && otaSync->fhssIndex == FHSSgetCurrIndex();
+        oldRate = inStep ? ExpressLRS_currAirRate_Modparams : nullptr;
+        announcedMicros = now;
+        announcedNonce = otaSync->nonce;
+        announcedFhss = otaSync->fhssIndex;
+        return false;
+    }
+
+    const uint32_t passed = now - announcedMicros;
+    if (passed > 200000)
+        oldRate = nullptr;
+    if (oldRate == nullptr || connectionState != disconnected)
+        return false;
+    const uint32_t nonce = announcedNonce + (passed + oldRate->interval / 2) / oldRate->interval;
+    const uint32_t hops = nonce / oldRate->FHSShopInterval - announcedNonce / oldRate->FHSShopInterval;
+    return otaSync->nonce == (uint8_t)nonce && otaSync->fhssIndex == (announcedFhss + hops) % FHSSgetSequenceCount();
+}
+
 // Stop the slot timer just after a tock(), when no packet is about to end. A tock() that sends
 // telemetry can take longer than 250us itself, so don't wait past the next one.
 static void murmurStopTimer()
@@ -1169,6 +1202,8 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
 
 #if defined(MURMUR_ENCRYPT)
     if (murmurLinkProven(now) && (otaSync->nonce != OtaNonce || otaSync->fhssIndex != FHSSgetCurrIndex()))
+        return false;
+    if (murmurOldRateSync(proposedRateIdx, otaSync))
         return false;
 #endif
 
