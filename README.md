@@ -182,6 +182,8 @@ fhss_key -> ASCON-XOF("FHSSv1" || fhss_key || domain_id) -> hop sequence
 
 Application-packet validation tries at most two counter candidates per call, prioritizing the expected or previously matched counter and continuing the wider search across packets. Acquisition requires three distinct consecutive matches before locking. Authenticated replay history anchors recovery independently of the speculative timer estimate, and disconnect resets preserve search progress. Distant unknown epochs take more packets to discover. Cold-start recovery at high TX epochs must be tested against the actual OTA implementation; standalone acquisition simulations are not sufficient evidence.
 
+The transmitter hears only a few telemetry packets a second, too few for a search across packets. It keeps those that do not fit and looks for their epoch in the main loop, a few tries per pass, from the last accepted packet to 256 epochs ahead of its own count. When two packets agree on the distance between both counts, it accepts the next one there. Telemetry comes back after a link loss of any length this way, but telemetry that the transmitter could not hear can also be replayed to it later.
+
 </details>
 
 ## FAQ
