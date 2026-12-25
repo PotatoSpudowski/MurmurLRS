@@ -1010,7 +1010,12 @@ bool ICACHE_RAM_ATTR UnpackChannelDataHybridWide(OTA_Packet_s const * const otaP
 
     // The round-robin switch, 6-7 bits with the switch index implied by the nonce
     const uint8_t switchByte = ota4->rc.switches;
-    uint8_t switchIndex = HybridWideNonceToSwitchIndex(OtaNonce);
+    uint8_t nonce = OtaNonce;
+#if defined(MURMUR_ENCRYPT)
+    // Go by the slot the packet was sent in. After a signal loss it can be the one before ours.
+    nonce -= murmur_candidate_nonce_offset;
+#endif
+    uint8_t switchIndex = HybridWideNonceToSwitchIndex(nonce);
     bool stubbornAck = (switchByte & 0b01000000) >> 6;
     if (switchIndex == 7)
     {
