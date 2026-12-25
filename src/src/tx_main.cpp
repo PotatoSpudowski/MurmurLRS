@@ -850,12 +850,15 @@ static void ChangeRadioParams()
   LbtEnableIfRequired();
 }
 
+static uint8_t SyncSpamAmountBeforeChange();
+
 void ModelUpdateReq()
 {
   // Force synspam with the current rate parameters in case already have a connection established
   if (config.SetModelId(crsfTransmitter.modelId))
   {
-    syncSpamCounter = syncSpamAmount;
+    // The new model can have another packet rate. Without a link a long announcement only delays the start
+    syncSpamCounter = connectionState == connected ? SyncSpamAmountBeforeChange() : syncSpamAmount;
     syncSpamCounterAfterRateChange = syncSpamAmountAfterRateChange;
     ModelUpdatePending = true;
   }
@@ -1038,9 +1041,10 @@ void clearOTAQueue()
 
 /***
  * @brief How many SYNCs announce a config change. An RX that misses them all after a rate change
- * stays on the old rate, so send up to 10 for that. One that hears the first has no RC until the
- * TX follows, and tries the old rate again after about 4 hop cycles at the new one. So send more
- * than syncSpamAmount only if the last goes out within 120ms and one hop cycle of the first.
+ * stays on the old rate, so send up to 10 for that, or at fast rates as many as fit in 90ms: the RX
+ * also saves the new rate in that time. One that hears the first has no RC until the TX follows,
+ * and tries the old rate again after about 4 hop cycles at the new one. So send more than
+ * syncSpamAmount only if the last goes out within 120ms and one hop cycle of the first.
  */
 static uint8_t SyncSpamAmountBeforeChange()
 {
@@ -1053,9 +1057,9 @@ static uint8_t SyncSpamAmountBeforeChange()
     const uint32_t channels = secondBand ? FHSSusableChannelsDual : FHSSusableChannels;
     const uint32_t hopCycle = channels * next->FHSShopInterval * next->interval;
     // Sync spam goes out in slots 1 and 2 of a hop, but at 1:2 slot 2 is telemetry
-    const uint32_t slotsPerSync = ExpressLRS_currTlmDenom == 2 ? current->FHSShopInterval : 2;
-    const uint32_t afterFirst = std::min<uint32_t>(120000, hopCycle) / (slotsPerSync * current->interval);
-    return constrain(1 + afterFirst, syncSpamAmount, 10);
+    const uint32_t syncInterval = (ExpressLRS_currTlmDenom == 2 ? current->FHSShopInterval : 2) * current->interval;
+    const uint32_t afterFirst = std::min<uint32_t>(120000, hopCycle) / syncInterval;
+    return constrain(1 + afterFirst, syncSpamAmount, std::max<uint32_t>(10, 1 + 90000 / syncInterval));
   }
 #endif
   return syncSpamAmount;
