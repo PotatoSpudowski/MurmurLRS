@@ -9,6 +9,7 @@
 #include "CRSFParameters.h"
 #include "MeanAccumulator.h"
 #include "PFD.h"
+#include "PWM.h"
 #include "dynpower.h"
 #include "freqTable.h"
 #include "msp.h"
@@ -928,6 +929,8 @@ static void murmurStopTimer()
         while(micros() - lastTock > 250 && PFDloop.getIntEventTime() == lastTock);
         hwTimer::stop();
     }
+    // An ESP8285 stops its servo outputs after 50ms without this, and a save often follows
+    PWM.feedWatchdog();
 }
 #endif
 
@@ -2259,7 +2262,8 @@ static bool murmurSaveTentative()
             FHSSgetNextFreq();
         nextTock += rate->interval;
     }
-    while ((int32_t)(nextTock - micros()) > 100);
+    while ((int32_t)(nextTock - micros()) > 100)
+        PWM.feedWatchdog();
 
     // WiFi runs in its own task and may have stopped the radio by now
     if (connectionState != tentative)
