@@ -2253,7 +2253,18 @@ static bool murmurSaveTentative()
     // Do what the missed tocks would have done, up to the next one that hops. That one is
     // left to the timer, because HandleFHSS() then also sets the channel.
     extern void MurmurTrackNonce();
-    uint32_t nextTock = PFDloop.getIntEventTime() + rate->interval;
+    // The timer started right at the end of the SYNC. Only packets that pass the check move it
+    // to its place behind them, and until then a small drift can make it count one of them
+    // twice. The SYNC says where that place is, so go there at once. It can be more than half a
+    // slot away (F500), so first find out how long after the end of a packet the tocks come.
+    const int32_t slack = std::max(rate->interval - 2 * ExpressLRS_currAirRate_RFperfParams->TOA, (int32_t)PACKET_TO_TOCK_SLACK);
+    int32_t behind = (int32_t)(PFDloop.getIntEventTime() + slack - PFDloop.getExtEventTime()) % rate->interval;
+    if (behind > rate->interval * 3 / 4)
+        behind -= rate->interval;
+    else if (behind < -rate->interval / 4)
+        behind += rate->interval;
+    hwTimer::phaseShift(0); // included here
+    uint32_t nextTock = PFDloop.getIntEventTime() + rate->interval + slack - behind;
     while ((int32_t)(nextTock - micros()) < 500 || (uint8_t)(OtaNonce + 1) % rate->FHSShopInterval != 0)
     {
         OtaNonce++;
