@@ -1328,6 +1328,14 @@ bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
     // the TX's end of the period so telemetry is received by the TX in the correct period. For all others,
     // schedule TOCK to be PACKET_TO_TOCK_SLACK (us) after RX packet reception.
     int32_t slack = std::max(ExpressLRS_currAirRate_Modparams->interval - 2 * ExpressLRS_currAirRate_RFperfParams->TOA, (int32_t)PACKET_TO_TOCK_SLACK);
+#if defined(MURMUR_ENCRYPT)
+    // While the signal is lost the timer runs on its own. When it gets ahead, the TOCK of this packet's
+    // slot comes before the packet, which then decrypts with the count of the slot before. The next TOCK
+    // is due a whole period later. Without this it would look almost a period late, and the correction
+    // would run through a slot that the TX does not have.
+    if ((otaPktPtr->std.type == PACKET_TYPE_RCDATA || otaPktPtr->std.type == PACKET_TYPE_DATA) && !MurmurNonceAligned())
+        slack += ExpressLRS_currAirRate_Modparams->interval;
+#endif
     PFDloop.extEvent(beginProcessing + slack);
 
     doStartTimer = false;
