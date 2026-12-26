@@ -935,6 +935,16 @@ static void murmurStopTimer()
     // An ESP8285 stops its servo outputs after 50ms without this, and a save often follows
     PWM.feedWatchdog();
 }
+
+// The link is lost, or a SYNC that does not fit starts it over
+static void ICACHE_RAM_ATTR murmurConnectionEnds()
+{
+    if (connectionState != connected)
+        return;
+    murmurSeenRate = UINT8_MAX; // cycleRfMode() starts with a full wait on this rate
+    if ((int32_t)(LastValidPacket - GotConnectionMillis) > murmurOldRateMemory)
+        murmurAltRate = murmurLockedRate;
+}
 #endif
 
 void LostConnection(bool resumeRx)
@@ -949,12 +959,7 @@ void LostConnection(bool resumeRx)
     extern void MurmurResetCounter();
     MurmurResetCounter();
     if (connectionState != disconnected) murmurLostMillis = millis();
-    if (connectionState == connected)
-    {
-        murmurSeenRate = UINT8_MAX; // cycleRfMode() starts with a full wait on this rate
-        if ((int32_t)(LastValidPacket - GotConnectionMillis) > murmurOldRateMemory)
-            murmurAltRate = murmurLockedRate;
-    }
+    murmurConnectionEnds();
 #endif
 
     setConnectionState(disconnected); //set lost connection
@@ -988,6 +993,9 @@ void LostConnection(bool resumeRx)
 
 void ICACHE_RAM_ATTR TentativeConnection(unsigned long now)
 {
+#if defined(MURMUR_ENCRYPT)
+    murmurConnectionEnds();
+#endif
     PFDloop.reset();
     setConnectionState(tentative);
     connectionHasModelMatch = false;
