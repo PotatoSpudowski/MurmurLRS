@@ -926,7 +926,8 @@ static void murmurStopTimer()
     const uint32_t lastTock = PFDloop.getIntEventTime();
     if (hwTimer::running)
     {
-        while(micros() - lastTock > 250 && PFDloop.getIntEventTime() == lastTock);
+        // The web server runs in its own task and may stop the timer meanwhile
+        while(hwTimer::running && micros() - lastTock > 250 && PFDloop.getIntEventTime() == lastTock);
         hwTimer::stop();
     }
     // An ESP8285 stops its servo outputs after 50ms without this, and a save often follows
