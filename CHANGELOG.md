@@ -5,6 +5,12 @@ All notable changes to MurmurLRS are documented here.
 ## Unreleased
 
 - Fix handshake states in which the transmitter could wait without limit for a receiver that was already in another key exchange. It now starts a new handshake.
+- Fix a reconnect that could take up to 2.2 s longer than in v0.11.0: one stray handshake message no longer makes the transmitter drop a key exchange that is about to finish.
+- Fix packet rate changes that a receiver on a weak link missed. The transmitter announces a change with more SYNC packets (10 instead of 3 at 200 Hz), then sends SYNC on the new rate until the receiver answers.
+- Fix control that stayed away for seconds after a packet rate change or a receiver restart. The receiver keeps its new connection while it saves the rate, saves it before the change on a good link, and waits longer on a rate where it hears packets.
+- Fix telemetry that never came back after a signal loss of more than 10 to 20 s, depending on the packet rate, and control that came back late when a rate change failed. Both ends now search for the other end's packet count in the background.
+- Fix control that stayed away for up to 6 s after a signal loss of about 1 to 2.5 s at fast packet rates.
+- Fix switch positions that could show up in the neighbouring channel after a signal loss in Wide switch mode.
 
 ## v0.11.0 (2026-12-23)
 

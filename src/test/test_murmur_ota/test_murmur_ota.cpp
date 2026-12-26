@@ -449,15 +449,15 @@ void test_sparse_downlink_acquires_across_epochs()
 
 // Generate the remote peer's traffic independently, preserving the production
 // receiver's keys, replay history and timer state throughout a transition.
-static OTA_Packet_s peerPacket(uint32_t counter, uint8_t size)
+static OTA_Packet_s peerPacket(uint32_t counter, uint8_t size, bool telemetry = false)
 {
-    const uint8_t up[16] = {1,2,3,4};
+    const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
     OTA_Packet_s packet{};
     packet.std.type = PACKET_TYPE_DATA;
     const uint8_t length = (size == OTA4_PACKET_SIZE ? OTA4_CRC_CALC_LEN : OTA8_CRC_CALC_LEN) - 1;
     auto *payload = reinterpret_cast<uint8_t *>(&packet) + 1;
     memset(payload, 0x5a, length);
-    const uint16_t mac = murmur_encrypt_packet(up, counter, PACKET_TYPE_DATA, 0,
+    const uint16_t mac = murmur_encrypt_packet(telemetry ? down : up, counter, PACKET_TYPE_DATA, telemetry,
         payload, length, size == OTA4_PACKET_SIZE ? 14 : 16);
     if (size == OTA4_PACKET_SIZE) {
         packet.std.crcHigh = mac >> 8;
@@ -466,9 +466,9 @@ static OTA_Packet_s peerPacket(uint32_t counter, uint8_t size)
     return packet;
 }
 
-static bool receivePeer(uint32_t counter, uint8_t size)
+static bool receivePeer(uint32_t counter, uint8_t size, bool telemetry = false)
 {
-    OTA_Packet_s packet = peerPacket(counter, size);
+    OTA_Packet_s packet = peerPacket(counter, size, telemetry);
     const bool accepted = OtaValidatePacketCrc(&packet);
     TEST_ASSERT_LESS_OR_EQUAL_UINT8(2, MurmurTestDecryptAttempts());
     if (accepted) {
@@ -535,6 +535,23 @@ void test_acquisition_revisits_epochs_after_nonce_phase_recovers()
     }
 }
 
+// A Wide packet does not say which switch it carries, that follows from the slot it was sent in.
+static void checkSwitch(uint8_t slot)
+{
+    uint32_t sent[CRSF_NUM_CHANNELS], received[CRSF_NUM_CHANNELS] = {};
+    for (unsigned i = 0; i < CRSF_NUM_CHANNELS; ++i) sent[i] = CRSF_CHANNEL_VALUE_1000 + 100 * i;
+    linkStats.uplink_TX_Power = 3;
+    OTA_Packet_s packet{};
+    const uint8_t receiverSlot = OtaNonce;
+    OtaNonce = slot;
+    OtaPackChannelData(&packet, sent, false);
+    OtaNonce = receiverSlot;
+    OtaUnpackChannelData(&packet, received);
+    for (unsigned i = 5; i < 12; ++i)
+        if (received[i]) TEST_ASSERT_UINT32_WITHIN(25, sent[i], received[i]);
+    TEST_ASSERT_EQUAL_UINT8(3, linkStats.uplink_TX_Power);
+}
+
 void test_learned_nonce_offset_remains_fast_across_wrap()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
@@ -546,6 +563,7 @@ void test_learned_nonce_offset_remains_fast_across_wrap()
             if (counter >= 255) {
                 TEST_ASSERT_TRUE(accepted);
                 TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
+                if (size == OTA4_PACKET_SIZE) checkSwitch(counter);
             }
         }
         // A later clock correction may remove the one-slot offset.
@@ -555,6 +573,7 @@ void test_learned_nonce_offset_remains_fast_across_wrap()
             recovered |= receivePeer(counter, size);
         }
         TEST_ASSERT_TRUE(recovered);
+        if (size == OTA4_PACKET_SIZE) checkSwitch(OtaNonce);
     }
 }
 
@@ -591,6 +610,88 @@ void test_disconnect_resets_preserve_cooperative_search_progress()
     TEST_ASSERT_TRUE(acquired);
 }
 
+// Telemetry comes only a few times a second. Whatever the distance between the two counts
+// (in epochs), two packets that get through have to agree on it and the third is accepted.
+static void findTelemetry(uint8_t size, unsigned silence, int distance, unsigned damaged, bool rateChange)
+{
+    const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
+    uint8_t random = 0;
+    OtaUpdateSerializers(smWideOr8ch, size);
+    OtaNonce = 0;
+    MurmurInit(true, fixtureRandom, &random);
+    for (unsigned i = 0; i < 1000; ++i) MurmurPoll(0); // the first HELLO drops the keys
+    MurmurInstallSessionKeys(up, down);
+    uint32_t counter = 0;
+    auto pass = [&](unsigned slots) {
+        while (slots--) {
+            OtaNonce = ++counter; MurmurTrackNonce();
+            for (unsigned i = 0; i < 8; ++i) MurmurPoll(0); // loop() runs several times per slot
+        }
+    };
+    for (unsigned i = 1; i <= 3; ++i) {
+        pass(64);
+        TEST_ASSERT_EQUAL(i == 3, receivePeer(counter, size, true));
+    }
+    const uint32_t old = counter;
+    if (rateChange) MurmurResetCounter();
+    pass(silence * 256);
+    for (unsigned i = 1; i <= 4; ++i) {
+        // Damaged packets don't match, and an old one is never accepted again.
+        for (unsigned j = 0; j < damaged; ++j) {
+            pass(64);
+            OTA_Packet_s packet = peerPacket(counter + distance * 256, size, true);
+            reinterpret_cast<uint8_t *>(&packet)[3] ^= j + 1;
+            TEST_ASSERT_FALSE(OtaValidatePacketCrc(&packet));
+        }
+        while (OtaNonce != (uint8_t)old) pass(1);
+        TEST_ASSERT_FALSE(receivePeer(old, size, true));
+        pass(64);
+        // With Gemini the other radio gets its own copy in the same slot, sometimes a damaged one.
+        OTA_Packet_s copy = peerPacket(counter + distance * 256, size, true);
+        if (i > 1) reinterpret_cast<uint8_t *>(&copy)[4] ^= 0x10;
+        TEST_ASSERT_FALSE(OtaValidatePacketCrc(&copy));
+        TEST_ASSERT_EQUAL(i > 2, receivePeer(counter + distance * 256, size, true));
+        if (i != 2) continue;
+        pass(64);
+        TEST_ASSERT_FALSE(receivePeer(counter + (distance + 3) * 256, size, true)); // a match by chance
+    }
+    TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
+}
+
+// The TX was at a faster packet rate for a while, so its count is far ahead when it comes back to a
+// slow one. A search across packets takes minutes at 25Hz, this one six packets at most.
+static void findRc(uint8_t size, unsigned ahead)
+{
+    OtaUpdateSerializers(smWideOr8ch, size);
+    OtaNonce = 0; initSession(false);
+    uint32_t counter = 0;
+    for (; counter < 600; ++counter) { OtaNonce = counter; MurmurTrackNonce(); receivePeer(counter, size); }
+    const uint32_t old = counter - 1;
+    MurmurResetCounter();               // LostConnection()
+    counter += ahead * 256;
+    OtaNonce = counter; MurmurSyncNonce();
+    unsigned packets = 0;
+    while (!receivePeer(counter, size)) {
+        OtaNonce = ++counter; MurmurTrackNonce();
+        for (unsigned i = 0; i < 300; ++i) MurmurPoll(0); // loop() runs many times per slot
+        TEST_ASSERT_LESS_THAN(6, ++packets);
+    }
+    OtaNonce = ++counter; MurmurTrackNonce();
+    TEST_ASSERT_FALSE(receivePeer(counter + ahead * 256, size)); // the distance no longer counts
+    TEST_ASSERT_TRUE(receivePeer(counter, size));
+    OtaNonce = old;
+    TEST_ASSERT_FALSE(receivePeer(old, size)); // replayed
+    // The RX looks ahead of its estimate only, for older packets it needs far more of them.
+    MurmurResetCounter();
+    counter += 50 * 256;
+    OtaNonce = counter; MurmurResyncCounter(100 * 256);
+    for (unsigned i = 0; i < 20; ++i) {
+        OtaNonce = ++counter; MurmurTrackNonce();
+        for (unsigned j = 0; j < 300; ++j) MurmurPoll(0);
+        TEST_ASSERT_FALSE(receivePeer(counter, size));
+    }
+}
+
 // A long full-link loss: the RX timer stops, the TX keeps counting. Resync must
 // land on the TX epoch, not scan up to it (that took seconds after 30 s+ losses).
 void test_resync_after_long_disconnect_acquires_quickly()
@@ -611,6 +712,14 @@ void test_resync_after_long_disconnect_acquires_quickly()
                 TEST_ASSERT_LESS_THAN(10, ++packets);
             }
         }
+        findTelemetry(size, 100, -100, 0, false); // the RX's timer stood still
+        findTelemetry(size, 100, -100, 3, false); // the same with a weak downlink
+        findTelemetry(size, 0, 11, 0, false);     // our timer stood still at 1000 Hz
+        findTelemetry(size, 0, 2, 0, true);
+        findTelemetry(size, 0, 500, 0, false);    // the RX had to start anew for many minutes
+        findRc(size, 5);
+        findRc(size, 100);
+        findRc(size, 1000);
     }
 }
 
