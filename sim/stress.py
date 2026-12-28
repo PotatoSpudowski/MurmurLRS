@@ -16,14 +16,15 @@ Families (--families, default all):
   clock       crystal error, millis() wrap mid-flight, blackout and handshake, counter exhaustion
   noise       frames with a valid outer checksum, a second pilot's link nearby
   damage      hours at the edge of range, where packets arrive with wrong bits, and reboots there
+  busy        flying, reboots and a signal loss next to Wi-Fi, which covers a quarter of the channels
   soak        random mixes of all the above with pass/fail rules
 
   python3 -I stress.py                                   # all families, build/ vs stock
   python3 -I stress.py --builds tree=build,master=build/baseline --baseline master
 
 Exit status 1 when a build other than the baseline ends without control more often than the
-baseline (default: stock), has more control gaps in the hours with damaged packets, or fails a
-soak rule in an episode where the baseline passes.
+baseline (default: stock), has more control gaps in the hours with damaged packets or next to
+Wi-Fi, or fails a soak rule in an episode where the baseline passes.
 """
 import argparse
 import json
@@ -300,6 +301,29 @@ def damage():
     return out
 
 
+def busy():
+    # The same 15% of all packets lost in three ways: evenly, on a quarter of the channels, and on a quarter of them
+    # with the one where a receiver without a link waits. At 2.4 GHz that one is in Wi-Fi channel 6. LoRa loses about
+    # 60% there in the worst position: https://cpham.perso.univ-pau.fr/LPWAN24/pdf/Presentation-HOCHET.pdf
+    out = []
+    for preset, quarter in (("v12-xr4-900", 10), ("v12-xr4-2g4", 20)):
+        for name, loss in (("15% loss on every channel", "damage,p=0,lost=0.15"),
+                           ("60% loss on a quarter of the channels", f"busy,p=0.6,value={quarter},sync=0"),
+                           ("60% loss on a quarter with the waiting channel", f"busy,p=0.6,value={quarter}")):
+            loss += ",dir=both,at=5,len=3600"
+            for seed in range(1, 5):
+                out.append(case("busy", f"{NAMES[preset]}, {name}, 10 minutes", preset, [loss], "--duration", 600,
+                                seed=seed))
+            for what, fault, event in (("RX reboot", "reboot,end=rx", "reboot-rx"),
+                                       ("TX reboot", "reboot,end=tx", "reboot-tx"),
+                                       ("3 s blackout", "loss,dir=both,len=3", "loss")):
+                for seed in range(1, 31):
+                    out.append(case("busy", f"{NAMES[preset]}, {name}, {what}", preset,
+                                    [loss, f"{fault},at={15 + 0.037 * seed:.2f}"], "--duration", 80, events=[event],
+                                    seed=seed))
+    return out
+
+
 def soak(n, seed0, episodes=None):
     """Random fault mixes. Stock runs the same schedule; see check_soak() for the rules."""
     out = []
@@ -351,7 +375,7 @@ def soak(n, seed0, episodes=None):
 
 
 FAMILIES = {"flap": flap, "reboots": reboots, "stalls": stalls, "rates": rates, "clock": clock, "noise": noise,
-            "damage": damage}
+            "damage": damage, "busy": busy}
 
 
 # ------------------------------------------------------------------ running
@@ -509,8 +533,8 @@ def check_soak(cases, res, builds):
 
 def compare(groups, fails, builds, baseline):
     """What decides the exit status: more unexpected wrong RC frames, more runs ending without control than in the
-    baseline (default: stock), more unexplained control gaps with damaged packets, and soak rules that fail while
-    the baseline passes them in the same episode, or fail by more than it does."""
+    baseline (default: stock), more unexplained control gaps with damaged packets or next to Wi-Fi, and soak rules that
+    fail while the baseline passes them in the same episode, or fail by more than it does."""
     ref = baseline or "stock"
     known = {c["episode"]: why for c, why in fails.get(ref, [])}
     worse = []
@@ -522,7 +546,7 @@ def compare(groups, fails, builds, baseline):
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['chan']} wrong RC frames ({ref}: {g[ref]['chan']})")
             if g[n]["never"] > g[ref]["never"]:
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['never']} runs never reconnected ({ref}: {g[ref]['never']})")
-            if fam == "damage" and g[n]["unexpl"] > g[ref]["unexpl"]:
+            if fam in ("damage", "busy") and g[n]["unexpl"] > g[ref]["unexpl"]:
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['unexpl']} control gaps ({ref}: {g[ref]['unexpl']})")
         for c, why in fails[n]:
             before = known.get(c["episode"], {})
@@ -534,7 +558,7 @@ def compare(groups, fails, builds, baseline):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--families", default="flap,reboots,stalls,rates,clock,noise,damage,soak")
+    ap.add_argument("--families", default="flap,reboots,stalls,rates,clock,noise,damage,busy,soak")
     ap.add_argument("--builds", default="current=build",
                     help="name=dir of MurmurLRS endpoint libraries (relative to sim/), comma separated")
     selection = ap.add_mutually_exclusive_group()

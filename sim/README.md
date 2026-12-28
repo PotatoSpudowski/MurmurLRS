@@ -96,12 +96,13 @@ Common options: `--firmware murmur|stock|both`, `--tlm N` (telemetry ratio enum,
 | `rate,at[,len]` and `tlm,at,value[,len]` | air rate or telemetry ratio change from the radio menu (`--alt-rate` names the second rate) |
 | `epoch,at,value` | fast-forward the encryption counters to just before exhaustion |
 | `damage,dir,at,len,p[,lost]` | edge of range: a share `p` of the packets arrives with wrong bits, as many as [ELRS counted](https://www.expresslrs.org/software/testing/crc-testing/), and a share `lost` not at all |
+| `busy,dir,at,len,p,value[,sync=0]` | another network on part of the band, such as Wi-Fi: a share `p` of the packets is lost on `value` random hop channels. One of them is the channel where a receiver without a link waits for the transmitter, unless `sync=0` |
 | `junk,dir,at,len,p[,crc=0]` | noise decoded instead of packets, with a valid checksum unless `crc=0` |
 | `pilot2,at,len,db` | a second ELRS link on the same band, this many dB stronger |
 
 `--ppm-tx`, `--ppm-rx` set crystal error and `--ms-offset` starts `millis()` near its wrap. The JSON output lists each fault as it happened and every control gap over 500 ms.
 
-`python3 -I stress.py --builds name=dir,...` runs eight families (flapping, reboots at every handshake step, stalls, rate changes, clock, noise, damaged packets, and a random soak with pass/fail rules) on each build and stock, and writes `results/stress.md`: reconnect time after each fault (typical, 95th percentile, worst), runs that never reconnect, unexplained gaps, bad RC frames and failsafes, with a command to reproduce every failure. About a minute on 4 cores. With `--baseline name` it exits with status 1 for more runs ending without control, more unexpected bad frames in a test group, more control gaps in the hours with damaged packets, or a new or worse soak failure. The default reference is stock.
+`python3 -I stress.py --builds name=dir,...` runs nine families (flapping, reboots at every handshake step, stalls, rate changes, clock, noise, damaged packets, Wi-Fi on part of the band, and a random soak with pass/fail rules) on each build and stock, and writes `results/stress.md`: reconnect time after each fault (typical, 95th percentile, worst), runs that never reconnect, unexplained gaps, bad RC frames and failsafes, with a command to reproduce every failure. About a minute on 4 cores. With `--baseline name` it exits with status 1 for more runs ending without control, more unexpected bad frames in a test group, more control gaps in the hours with damaged packets or next to Wi-Fi, or a new or worse soak failure. The default reference is stock.
 
 To repeat selected soak episodes, use their zero-based report IDs and the original `--soak-seed` (default 1). The rates family also runs a fixed 120-second case where both endpoints restart before the transmitter returns to its original rate.
 
@@ -110,6 +111,8 @@ python3 -I stress.py --families soak --soak-episodes 172 181 --builds tree=build
 ```
 
 The damage family flies four hours at each of four packet rates under the conditions that ELRS measured in [five hours at −108 dBm](https://www.expresslrs.org/software/testing/crc-testing/): 77% of the packets good, 5.5% with wrong bits, the others not heard. One more hour each is a deep fade: 18% good, 41% with wrong bits, 41% not heard. The check in a packet has only 14 or 16 bits, so a few in 100,000 damaged packets pass it by chance. That can cost a frame with wrong values, but it must not cost control. The report lists every control gap in these hours as unexplained.
+
+The busy family loses the same 15% of all packets in three ways: evenly, on a quarter of the channels, and on a quarter of them with the channel where a receiver without a link waits. At 2.4 GHz that is channel 40 of 80 (2440.4 MHz), inside Wi-Fi channel 6, and 60% is about what LoRa loses [next to Wi-Fi in the worst position](https://cpham.perso.univ-pau.fr/LPWAN24/pdf/Presentation-HOCHET.pdf). A link that is up doesn't notice the difference. A reconnect does, in stock ExpressLRS too: it takes up to three times as long when the waiting channel is busy.
 
 The JSON field `channel_errors` counts all wrong RC frames. The stress report lists the subset decoded directly from injected uplink junk or a damaged packet (`junk_channel_errors`) separately. Only this subset is excluded from the integrity check. Downlink noise and scheduled noise that never replaces a packet give no exemption. Errors on later frames still count, except a value that a damaged packet has set, until a packet changes it. `damaged` counts the uplink packets with wrong bits and `damaged_accepted` the RC frames decoded from them.
 
