@@ -13,7 +13,7 @@ Runs a MurmurLRS (or stock ExpressLRS) transmitter and receiver against each oth
 | Which packet goes out in each slot, SYNC timing, telemetry slots, RX connection states and failsafe | Modelled in `endpoint.cpp`, following `tx_main.cpp` and `rx_main.cpp`; each rule names its firmware function. The Makefile reads from `tx_main.cpp` how the transmitter repeats SYNCs around a rate change and when telemetry is overdue, and how long it looks for the receiver on each rate when the rate is changed right after a restart |
 | Saving settings | Modelled in `endpoint.cpp`: the flash write blocks that end's main loop and radio. Both ends save a new packet rate, and the receiver also saves its power-on counter on the first SYNC after a restart. `murmurSaveTentative()` keeps the new connection meanwhile, without it the receiver drops it. `--tx-save-ms` (default 5, about what an ESP32 needs for one entry) and `--rx-save-ms` (default 35, an ESP8285 rewriting a flash sector) |
 | How the receiver looks for the transmitter's packet rate | Modelled in `endpoint.cpp`, following `cycleRfMode()`. The Makefile reads its rules and waiting times from `rx_main.cpp`. Only two rates exist here, the current one and `--alt-rate`. A real receiver that has restarted searches up to 20, so if it leaves the right one, it needs much longer to come back than it does here |
-| Radio channel | Modelled in `linksim.cpp`: free-space path loss plus environment loss, shared shadowing, slow fading per antenna or frequency, per-packet fading, a logistic packet-error curve around the rate's sensitivity |
+| Radio channel | Modelled in `linksim.cpp`: free-space path loss plus environment loss, shared shadowing, slow fading per antenna or frequency, per-packet fading, a logistic packet-error curve around the rate's sensitivity. A packet arrives intact or not at all, wrong bits come only from the `damage` and `junk` faults |
 | Dual radios | Modelled in `linksim.cpp` and `endpoint.cpp`: one RF trial per receiving radio, interrupt order, and the second-packet check of `CheckForSecondPacket()` |
 
 Each endpoint is a shared library with its own copy of the firmware globals, so TX and RX run in one process without touching each other's state. The simulator compares CH1–12 with the transmitted values, allowing for quantization. CH6–12 have distinct fixed values so a switch in the wrong channel is detectable. The comparison skips the first second after a detected rate change while auxiliary channels refill.
@@ -95,12 +95,13 @@ Common options: `--firmware murmur|stock|both`, `--tlm N` (telemetry ratio enum,
 | `stall,end,kind=loop/cpu,at,len` | main loop blocked (flash write, Lua), or no timer and radio at all |
 | `rate,at[,len]` and `tlm,at,value[,len]` | air rate or telemetry ratio change from the radio menu (`--alt-rate` names the second rate) |
 | `epoch,at,value` | fast-forward the encryption counters to just before exhaustion |
+| `damage,dir,at,len,p[,lost]` | edge of range: a share `p` of the packets arrives with wrong bits, as many as [ELRS counted](https://www.expresslrs.org/software/testing/crc-testing/), and a share `lost` not at all |
 | `junk,dir,at,len,p[,crc=0]` | noise decoded instead of packets, with a valid checksum unless `crc=0` |
 | `pilot2,at,len,db` | a second ELRS link on the same band, this many dB stronger |
 
 `--ppm-tx`, `--ppm-rx` set crystal error and `--ms-offset` starts `millis()` near its wrap. The JSON output lists each fault as it happened and every control gap over 500 ms.
 
-`python3 -I stress.py --builds name=dir,...` runs seven families (flapping, reboots at every handshake step, stalls, rate changes, clock, noise, and a random soak with pass/fail rules) on each build and stock, and writes `results/stress.md`: reconnect time after each fault (typical, 95th percentile, worst), runs that never reconnect, unexplained gaps, bad RC frames and failsafes, with a command to reproduce every failure. About a minute on 4 cores. With `--baseline name` it exits with status 1 for more runs ending without control, more unexpected bad frames in a test group, or a new or worse soak failure. The default reference is stock.
+`python3 -I stress.py --builds name=dir,...` runs eight families (flapping, reboots at every handshake step, stalls, rate changes, clock, noise, damaged packets, and a random soak with pass/fail rules) on each build and stock, and writes `results/stress.md`: reconnect time after each fault (typical, 95th percentile, worst), runs that never reconnect, unexplained gaps, bad RC frames and failsafes, with a command to reproduce every failure. About a minute on 4 cores. With `--baseline name` it exits with status 1 for more runs ending without control, more unexpected bad frames in a test group, more control gaps in the hours with damaged packets, or a new or worse soak failure. The default reference is stock.
 
 To repeat selected soak episodes, use their zero-based report IDs and the original `--soak-seed` (default 1). The rates family also runs a fixed 120-second case where both endpoints restart before the transmitter returns to its original rate.
 
@@ -108,7 +109,9 @@ To repeat selected soak episodes, use their zero-based report IDs and the origin
 python3 -I stress.py --families soak --soak-episodes 172 181 --builds tree=build,master=build/baseline --baseline master --out results/selected.md
 ```
 
-The JSON field `channel_errors` counts all wrong RC frames. The stress report lists the subset decoded directly from injected uplink junk (`junk_channel_errors`) separately. Only this subset is excluded from the integrity check. Downlink noise and scheduled noise that never replaces a packet give no exemption. Errors on later frames still count.
+The damage family flies four hours at each of four packet rates under the conditions that ELRS measured in [five hours at −108 dBm](https://www.expresslrs.org/software/testing/crc-testing/): 77% of the packets good, 5.5% with wrong bits, the others not heard. The check in a packet has only 14 or 16 bits, so a few in 100,000 damaged packets pass it by chance. That can cost a frame with wrong values, but it must not cost control. The report lists every control gap in these hours as unexplained.
+
+The JSON field `channel_errors` counts all wrong RC frames. The stress report lists the subset decoded directly from injected uplink junk or a damaged packet (`junk_channel_errors`) separately. Only this subset is excluded from the integrity check. Downlink noise and scheduled noise that never replaces a packet give no exemption. Errors on later frames still count, except a value that a damaged packet has set, until a packet changes it. `damaged` counts the uplink packets with wrong bits and `damaged_accepted` the RC frames decoded from them.
 
 `make bench` exits with status 1 when any of its runs is noticeably longer without control than the baseline, more often never comes back, or delivers more RC frames with wrong values.
 
