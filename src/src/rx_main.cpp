@@ -875,9 +875,28 @@ static constexpr uint32_t murmurMinRateWait = 2000;
 static constexpr int32_t murmurOldRateMemory = 10000;
 // A restarted receiver can't check any packet until it has a SYNC, and the TX takes up to 2 s to
 // notice the restart and send them often. So while searching all rates, wait at least this long
-// where packets come in at all. Coming back to that rate can take half a minute.
+// where its packets come in. Coming back to that rate can take half a minute.
 static constexpr uint32_t murmurHeardWait = 5000;
-static volatile bool murmurHeard; // a packet has come in since the search moved to this rate
+static volatile bool murmurHeard; // packets have come in since the search moved to this rate, and they fit it
+
+// Rates with the same modulation hear each other: the packets of 200Hz Full come in at 250Hz too, and the
+// wait would be in vain. There they are not a whole number of slots apart, or go on when the TX would have
+// hopped already.
+static void ICACHE_RAM_ATTR murmurHear(uint32_t const timeUs)
+{
+    static uint32_t first; // packet since the TX came to this channel
+    uint32_t const slot = ExpressLRS_currAirRate_Modparams->interval;
+    uint32_t const since = timeUs - first;
+    bool const isFirst = since >= 2 * slot * ExpressLRS_currAirRate_Modparams->FHSShopInterval;
+    if (isFirst)
+        first = timeUs;
+    // Right after the start any packet will do, because this rate worked last. With one radio on each band,
+    // the two copies of a packet don't end at the same time.
+    if (isFirst || RFmodeCycleMultiplier != 1 || FHSSuseDualBand)
+        murmurHeard = true;
+    else if (since > 1500) // not just the same packet from the second radio
+        murmurHeard = since + 500 < 4 * slot && (since + 500) % slot <= 1000;
+}
 
 // Authenticated packets in the last half second, decrypted at OtaNonce itself, prove
 // our nonce and FHSS position. The TX's current SYNC always agrees with them, so one
@@ -1319,7 +1338,8 @@ bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
     }
     uint32_t const beginProcessing = micros();
 #if defined(MURMUR_ENCRYPT)
-    murmurHeard = true;
+    if (connectionState == disconnected)
+        murmurHear(beginProcessing);
 #endif
 
     OTA_Packet_s * const otaPktPtr = (OTA_Packet_s * const)Radio.RXdataBuffer;
