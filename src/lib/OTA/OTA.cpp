@@ -43,6 +43,7 @@ static uint8_t murmur_search_step = 0;
 static uint8_t murmur_candidate_nonce_offset = 0;
 static uint32_t murmur_acquire_clock_epoch = 0;
 static uint8_t  murmur_lock_fail_count = 0;
+static bool     murmur_count_kept = false; // no lock, but only because of failing packets: our count may still be right
 #define MURMUR_ACQUIRE_THRESHOLD 3
 #define MURMUR_DECRYPT_ATTEMPTS_PER_PACKET 2
 #define MURMUR_LOCK_FAIL_MAX 16
@@ -144,7 +145,7 @@ void MurmurInstallSessionKeys(const uint8_t up[16], const uint8_t down[16])
     murmur_nonce_epoch = 0;
     murmur_prev_nonce = OtaNonce;
     // Both directions acquire independently: peers install at different slots.
-    murmur_epoch_locked = false;
+    murmur_epoch_locked = murmur_count_kept = false;
     murmur_acquire_count = 0;
     murmur_acquire_epoch = 0;
     murmur_acquire_scan_pos = 0;
@@ -280,7 +281,7 @@ void MurmurResetCounter()
     ++murmur_send_epoch;
     murmur_send_prev = OtaNonce;
     murmur_prev_nonce = OtaNonce;
-    murmur_epoch_locked = false;
+    murmur_epoch_locked = murmur_count_kept = false;
     murmur_acquire_count = 0;
     murmur_counting = false;
     MurmurForgetUnmatched();
@@ -322,6 +323,7 @@ void MurmurSyncNonce()
 {
     MurmurLock lock;
     // SYNC may adjust the slot clock, never receive history or traffic keys.
+    if (murmur_prev_nonce != OtaNonce) murmur_count_kept = false;
     murmur_prev_nonce = OtaNonce;
 }
 
@@ -531,7 +533,7 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
         if (!murmur_decrypt_packet(murmur_receive_key, candidate, ad_header, direction,
                                   payload, payload_len, received_mac, mac_bits)) continue;
         // On the TX a match at the second attempt is the third packet with this distance.
-        if (murmur_epoch_locked || (murmur_is_tx && attempt)) {
+        if (murmur_epoch_locked || (murmur_is_tx && attempt) || (murmur_count_kept && candidate == expected)) {
             murmur_replay_t replay = murmur_replay_state;
             if (!murmur_replay_check(&replay, candidate)) return false;
             // A damaged packet can match by chance. That must not move our count: the next packets would
@@ -591,7 +593,10 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
     }
     murmur_acquire_count = 0;
     if (murmur_epoch_locked && ++murmur_lock_fail_count >= MURMUR_LOCK_FAIL_MAX) {
+        // In a deep fade that takes no more than damaged packets, and three good ones in a row are rare there.
+        // So we search from now on, but still take every packet that fits our count.
         murmur_epoch_locked = false;
+        murmur_count_kept = true;
         murmur_lock_fail_count = 0;
     }
     return false;

@@ -157,7 +157,10 @@ structural bounds, not measurements of device execution time.
   last known neighborhood alongside a bounded forward scan, so a damaged first
   packet cannot strand a new peer far from epoch zero. Once acquired, the count
   moves elsewhere only when two different packets match there, because a damaged
-  packet matches some count by chance now and then.
+  packet matches some count by chance now and then. Sixteen failing packets in a
+  row start the search again. A packet that fits the expected count is still
+  accepted at once, until the count itself may be wrong: after a disconnect, a rate
+  change or a SYNC that moves the slot clock.
 
 ## Boot entropy
 

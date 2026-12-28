@@ -577,14 +577,14 @@ void test_learned_nonce_offset_remains_fast_across_wrap()
     }
 }
 
-static uint32_t lockReceiver(uint8_t size)
+static uint32_t lockReceiver(uint8_t size, bool tx = false)
 {
     OtaUpdateSerializers(smWideOr8ch, size);
-    OtaNonce = 0; initSession(false);
+    OtaNonce = 0; initSession(tx);
     uint32_t counter = 0;
     for (; counter < 600; ++counter) {
         OtaNonce = counter; MurmurTrackNonce();
-        TEST_ASSERT_EQUAL(counter >= 2, receivePeer(counter, size));
+        TEST_ASSERT_EQUAL(counter >= 2, receivePeer(counter, size, tx));
     }
     return counter;
 }
@@ -650,6 +650,59 @@ void test_second_match_moves_the_count()
             TEST_ASSERT_GREATER_THAN_UINT(1, good);
             TEST_ASSERT_EQUAL_UINT(good, followCount(size, distance, 0, good));
             followCount(size, distance, 2, 0);
+        }
+    }
+}
+
+// A deep fade: most packets come in damaged, and now and then one of them matches another count by chance.
+// After 16 of them even two that agree move nothing, because by then the search looks far ahead.
+static void fade(uint32_t &counter, uint8_t size, bool telemetry, unsigned packets)
+{
+    for (unsigned i = 1; i <= packets; ++i) {
+        OtaNonce = ++counter; MurmurTrackNonce();
+        const unsigned match = i > 16 ? !(i % 2) : i % 4 ? 0 : i / 4; // distance in epochs, 0 = damaged
+        OTA_Packet_s packet = peerPacket(counter + match * 256, size, telemetry);
+        if (!match) reinterpret_cast<uint8_t *>(&packet)[3] ^= 0x10;
+        TEST_ASSERT_FALSE(OtaValidatePacketCrc(&packet));
+        MurmurSyncNonce(); // a SYNC that fits our slot clock
+    }
+}
+
+void test_every_good_packet_counts_in_a_deep_fade()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (bool telemetry : {false, true}) {
+            uint32_t counter = lockReceiver(size, telemetry);
+            for (unsigned packets : {1, 15, 17, 19, 51, 301}) {
+                fade(counter, size, telemetry, packets);
+                OtaNonce = ++counter; MurmurTrackNonce();
+                TEST_ASSERT_TRUE(receivePeer(counter, size, telemetry));
+                TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
+            }
+        }
+    }
+}
+
+// Once our count may be wrong, one packet that fits it is no proof any more.
+void test_fade_does_not_vouch_for_a_new_count()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (unsigned change = 0; change < 3; ++change) {
+            uint32_t counter = lockReceiver(size);
+            fade(counter, size, false, 17);
+            counter += 3;
+            OtaNonce = counter;
+            if (change == 0) MurmurSyncNonce();       // a SYNC moves the slot clock
+            else if (change == 1) MurmurResetCounter(); // disconnect or rate change
+            else {
+                const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
+                MurmurInstallSessionKeys(up, down);
+                counter = OtaNonce;
+            }
+            for (unsigned i = 1; i <= 3; ++i) {
+                TEST_ASSERT_EQUAL(i == 3, receivePeer(counter, size));
+                OtaNonce = ++counter; MurmurTrackNonce();
+            }
         }
     }
 }
@@ -883,6 +936,8 @@ int main()
     RUN_TEST(test_rate_recovery_preserves_live_history_with_clock_overshoot);
     RUN_TEST(test_one_match_elsewhere_does_not_move_the_count);
     RUN_TEST(test_second_match_moves_the_count);
+    RUN_TEST(test_every_good_packet_counts_in_a_deep_fade);
+    RUN_TEST(test_fade_does_not_vouch_for_a_new_count);
     RUN_TEST(test_failed_validation_has_fixed_crypto_budget);
     RUN_TEST(test_acquisition_revisits_epochs_after_nonce_phase_recovers);
     RUN_TEST(test_learned_nonce_offset_remains_fast_across_wrap);

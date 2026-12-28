@@ -14,6 +14,7 @@ All notable changes to MurmurLRS are documented here.
 - Fix control that stayed away for up to 6 s after a signal loss of about 1 to 2.5 s at fast packet rates.
 - Fix switch positions that could show up in the neighbouring channel after a signal loss in Wide switch mode.
 - Fix control that could stay away for up to 9 s at the edge of range, about once in 1 to 8 hours of flight there, depending on the packet rate. A damaged packet could match a later packet count by chance, and the receiver then refused the good ones as too old.
+- Fix control that dropped out many times an hour in a deep fade, with fewer than about one good packet in four. After 16 damaged packets in a row, the receiver waited for three good ones in a row. Now it takes the next good one, and so does the transmitter with telemetry.
 
 ## v0.11.0 (2026-12-23)
 
