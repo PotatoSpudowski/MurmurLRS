@@ -135,7 +135,7 @@ void MurmurLink::poll(uint32_t now)
     const bool probe = ready && (idle || stray) && now - lastGood_ >= 1000 &&
                        (pairWait_ || !probing || lost || now - lastStart_ >= 10000) &&
                        (!noEntropy_ || now - lastStart_ >= 10000);
-    if (tx_ && (!started_ || restart || probe || (!ready && (lost || now - lastStart_ >= 10000)))) {
+    if (tx_ && (startState_ != StartState::Done || restart || probe || (!ready && (lost || now - lastStart_ >= 10000)))) {
         const uint8_t result = session_.start(out);
         const bool busy = result & MurmurSession::Busy, sent = result & MurmurSession::Send;
         // Busy: the new exchange's key pair is still being computed, a slice per loop
@@ -148,13 +148,17 @@ void MurmurLink::poll(uint32_t now)
             MurmurLock lock;
             output_ = false;
             if (!pairWait_) {
-                if (!probe) { ready_ = false; invalidate_(); }
+                if (!probe) {
+                    ready_ = false;
+                    // A sliced start spans many polls. Invalidate once, immediately.
+                    if (startState_ != StartState::Pending || restart) invalidate_();
+                }
                 // No entropy for a probe: keep the session as it is and retry in 10 s.
                 probing_ = probe && sent;
             }
         }
         if (!pairWait_) {
-            started_ = !busy;
+            startState_ = busy ? StartState::Pending : StartState::Done;
             if (!busy) {
                 lastStart_ = now;
                 noEntropy_ = !sent;

@@ -433,9 +433,13 @@ void test_overflow_and_malformed_frames_are_bounded() {
 void test_counter_exhaustion_requests_fresh_session() {
     Pair p; p.connect();
     uint8_t old[16]; memcpy(old,txUp,16);
+    const unsigned before = txInvalidations;
     p.tx->requestRestart();
     TEST_ASSERT_FALSE(p.tx->ready());
+    p.step();
+    TEST_ASSERT_EQUAL(before + 1,txInvalidations);
     p.connect();
+    TEST_ASSERT_EQUAL(before + 1,txInvalidations);
     TEST_ASSERT_NOT_EQUAL(0,memcmp(old,txUp,16));
 }
 void test_millis_wrap_does_not_break_establishment_or_liveness() {
@@ -483,6 +487,7 @@ void test_sliced_key_exchange_pairs_and_rekeys() {
         p.step();
         TEST_ASSERT_LESS_THAN(1500,++steps); // four scalar multiplications, two at a time
     }
+    TEST_ASSERT_EQUAL(1,txInvalidations);
     TEST_ASSERT_GREATER_THAN(400,steps); // the slicing did hold it back
     for (unsigned i=0;i<400;++i) p.step(); // the TX's next key pair, computed ahead
     uint8_t old[16]; memcpy(old,txUp,16);

@@ -28,7 +28,9 @@ private:
     MurmurSessionFrames assembler_;
     Install install_;
     Invalidate invalidate_;
-    bool tx_, started_ = false;
+    bool tx_;
+    enum class StartState : uint8_t { Initial, Pending, Done };
+    StartState startState_ = StartState::Initial;
     bool haveData_ = false, healthy_ = false, ready_ = false, goodData_ = false, restart_ = false;
     bool probing_ = false; // TX: new handshake pending while the current keys stay in use
     bool noEntropy_ = false; // TX: the last start got no key pair; retry after 10 s
