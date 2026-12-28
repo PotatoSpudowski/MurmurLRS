@@ -501,10 +501,16 @@ def main():
     a = ap.parse_args()
     builds = {}
     for item in a.builds.split(","):
-        name, d = item.split("=")
+        name, sep, d = item.partition("=")
+        if not sep or not d or not name or name == "stock" or name in builds:
+            ap.error("use unique name=dir entries, reserving stock for ExpressLRS")
         builds[name] = str((HERE / d).resolve())
     if a.baseline and a.baseline not in builds:
         ap.error(f"--baseline {a.baseline} is not one of the --builds")
+    if a.baseline and len(builds) == 1:
+        ap.error("include a candidate build to compare with the baseline")
+    if "soak" in a.families.split(",") and a.soak < 1:
+        ap.error("--soak must be positive when running soak")
     fams = a.families.split(",")
     unknown = [f for f in fams if f not in FAMILIES and f != "soak"]
     if unknown:

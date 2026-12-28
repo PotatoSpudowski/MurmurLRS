@@ -820,6 +820,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "unknown scenario %s\n", o.scenario.c_str());
         return 2;
     }
+    if (o.firmware != "stock" && o.firmware != "murmur" && o.firmware != "both") {
+        fprintf(stderr, "unknown firmware %s\n", o.firmware.c_str());
+        return 2;
+    }
     if (o.channels && (o.channels < 3 || o.channels > 80)) { fprintf(stderr, "--channels must be 3 to 80\n"); return 2; }
     const Preset *preset = nullptr;
     Preset custom;
@@ -854,6 +858,7 @@ int main(int argc, char **argv)
     FILE *csv = nullptr;
     if (!o.csv.empty()) {
         csv = fopen(o.csv.c_str(), "w");
+        if (!csv) { perror(o.csv.c_str()); return 2; }
         fprintf(csv, "firmware,t_s,km,up_margin_db,down_margin_db,rx_state,tx_session,rx_session,rc_age_ms,tx_denom,rx_denom\n");
     }
     std::vector<bool> runs;
@@ -893,6 +898,6 @@ int main(int argc, char **argv)
                        r.loss_km, sim.uplink_limit_km(), sim.downlink_limit_km());
         }
     }
-    if (csv) fclose(csv);
+    if (csv && fclose(csv) != 0) { perror(o.csv.c_str()); return 2; }
     return 0;
 }
