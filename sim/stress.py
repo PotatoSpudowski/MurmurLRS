@@ -17,14 +17,15 @@ Families (--families, default all):
   noise       frames with a valid outer checksum, a second pilot's link nearby
   damage      hours at the edge of range, where packets arrive with wrong bits, and reboots there
   busy        flying, reboots and a signal loss next to Wi-Fi, which covers a quarter of the channels
+  hours       an hour (--hours) at every packet rate at the edge of range
   soak        random mixes of all the above with pass/fail rules
 
   python3 -I stress.py                                   # all families, build/ vs stock
   python3 -I stress.py --builds tree=build,master=build/baseline --baseline master
 
 Exit status 1 when a build other than the baseline ends without control more often than the
-baseline (default: stock), has more control gaps in the hours with damaged packets or next to
-Wi-Fi, or fails a soak rule in an episode where the baseline passes.
+baseline (default: stock), has more control gaps in the long flights (damage, busy, hours), or
+fails a soak rule in an episode where the baseline passes.
 """
 import argparse
 import json
@@ -49,6 +50,9 @@ WRAP = 1 << 32
 TAIL = 20.0   # fault-free seconds at the end of every run
 SLOW = 3.0    # soak: a reconnect this much slower than stock fails (median of the link seeds)
 LINK_SEEDS = 3  # soak: radio randomness seeds per episode, same faults
+# Shares that ELRS measured in five hours at -108 dBm, 2.4 GHz 500Hz: 77% of the packets good, 5.5% with
+# wrong bits, the others not heard. https://www.expresslrs.org/software/testing/crc-testing/
+EDGE = "damage,dir=both,p=0.055,lost=0.175"
 
 
 def linksim(args):
@@ -282,22 +286,19 @@ def noise():
 
 
 def damage():
-    # Shares that ELRS measured in five hours at -108 dBm, 2.4 GHz 500Hz: 77% of the packets good, 5.5% with
-    # wrong bits, the others not heard. https://www.expresslrs.org/software/testing/crc-testing/
-    edge = "damage,dir=both,at=5,p=0.055,lost=0.175"
     out = []
     for name, preset, extra in (("900 MHz 200Hz Full", "v12-xr4-900", []), ("900 MHz 250Hz", "v12-xr4-900-250", []),
                                 ("2.4 GHz 333Hz Full", "v12-xr4-2g4", []),
                                 ("2.4 GHz 500Hz", "v12-xr4-2g4", ["--rate", "RATE_LORA_2G4_500HZ"])):
         for seed in range(1, 5):
-            out.append(case("damage", f"{name}, an hour at the edge of range", preset, [f"{edge},len=3600"], *extra,
+            out.append(case("damage", f"{name}, an hour at the edge of range", preset, [f"{EDGE},at=5,len=3600"], *extra,
                             seed=seed))
         out.append(case("damage", f"{name}, an hour in a deep fade", preset,
                         ["damage,dir=both,at=5,len=3600,p=0.41,lost=0.41"], *extra))
         for end in ("rx", "tx"):
             for seed in range(1, 11):
                 out.append(case("damage", f"{name}, {end.upper()} reboot at the edge of range", preset,
-                                [f"{edge},len=40", f"reboot,end={end},at=15"], *extra, seed=seed))
+                                [f"{EDGE},at=5,len=40", f"reboot,end={end},at=15"], *extra, seed=seed))
     return out
 
 
@@ -321,6 +322,24 @@ def busy():
                     out.append(case("busy", f"{NAMES[preset]}, {name}, {what}", preset,
                                     [loss, f"{fault},at={15 + 0.037 * seed:.2f}"], "--duration", 80, events=[event],
                                     seed=seed))
+    return out
+
+
+def hours(n):
+    # Every packet rate once, because it runs the same on every radio chip. The crystals are 20 ppm off, and
+    # millis() wraps after half an hour.
+    chips = {}
+    for line in subprocess.run([str(SIM), "--list"], check=True, capture_output=True, text=True).stdout.splitlines():
+        if line.startswith("rate "):
+            _, chip, rate = line.split()
+            chips.setdefault(rate, chip)
+    out = []
+    for rate, chip in chips.items():
+        name = rate[5:].replace("HZ", "Hz").replace("_8CH", " Full").replace("_", " ")
+        for seed in range(1, n + 1):
+            out.append(case("hours", f"{name}, {n} h at the edge of range", PRESETS["900" if "_900_" in rate else "2g4"],
+                            [f"{EDGE},at=60,len=3600"], "--family", chip, "--rate", rate, "--ppm-tx", 20, "--ppm-rx", -20,
+                            "--ms-offset", WRAP - 1800000, seed=seed, setup="xband" if "DUAL" in rate else "single"))
     return out
 
 
@@ -375,7 +394,8 @@ def soak(n, seed0, episodes=None):
 
 
 FAMILIES = {"flap": flap, "reboots": reboots, "stalls": stalls, "rates": rates, "clock": clock, "noise": noise,
-            "damage": damage, "busy": busy}
+            "damage": damage, "busy": busy, "hours": hours}
+LONG = ("damage", "busy", "hours")  # long flights in which control must not be lost
 
 
 # ------------------------------------------------------------------ running
@@ -533,8 +553,8 @@ def check_soak(cases, res, builds):
 
 def compare(groups, fails, builds, baseline):
     """What decides the exit status: more unexpected wrong RC frames, more runs ending without control than in the
-    baseline (default: stock), more unexplained control gaps with damaged packets or next to Wi-Fi, and soak rules that
-    fail while the baseline passes them in the same episode, or fail by more than it does."""
+    baseline (default: stock), more unexplained control gaps in the long flights, and soak rules that fail while the
+    baseline passes them in the same episode, or fail by more than it does."""
     ref = baseline or "stock"
     known = {c["episode"]: why for c, why in fails.get(ref, [])}
     worse = []
@@ -546,7 +566,7 @@ def compare(groups, fails, builds, baseline):
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['chan']} wrong RC frames ({ref}: {g[ref]['chan']})")
             if g[n]["never"] > g[ref]["never"]:
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['never']} runs never reconnected ({ref}: {g[ref]['never']})")
-            if fam in ("damage", "busy") and g[n]["unexpl"] > g[ref]["unexpl"]:
+            if fam in LONG and g[n]["unexpl"] > g[ref]["unexpl"]:
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['unexpl']} control gaps ({ref}: {g[ref]['unexpl']})")
         for c, why in fails[n]:
             before = known.get(c["episode"], {})
@@ -558,9 +578,10 @@ def compare(groups, fails, builds, baseline):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--families", default="flap,reboots,stalls,rates,clock,noise,damage,busy,soak")
+    ap.add_argument("--families", default="flap,reboots,stalls,rates,clock,noise,damage,busy,hours,soak")
     ap.add_argument("--builds", default="current=build",
                     help="name=dir of MurmurLRS endpoint libraries (relative to sim/), comma separated")
+    ap.add_argument("--hours", type=int, default=1, help="hours family: flight time at each packet rate")
     selection = ap.add_mutually_exclusive_group()
     selection.add_argument("--soak", type=int, default=200, help="number of soak episodes")
     selection.add_argument("--soak-episodes", type=int, nargs="+", metavar="ID",
@@ -583,13 +604,15 @@ def main():
     if "soak" in a.families.split(",") and a.soak < 1:
         ap.error("--soak must be positive when running soak")
     fams = a.families.split(",")
+    if "hours" in fams and a.hours < 1:
+        ap.error("--hours must be positive")
     if a.soak_episodes is not None:
         if "soak" not in fams or min(a.soak_episodes) < 0 or len(set(a.soak_episodes)) != len(a.soak_episodes):
             ap.error("--soak-episodes requires the soak family and distinct nonnegative IDs")
     unknown = [f for f in fams if f not in FAMILIES and f != "soak"]
     if unknown:
         ap.error("unknown families: " + ", ".join(unknown))
-    cases = [c for f in fams if f in FAMILIES for c in FAMILIES[f]()]
+    cases = [c for f in fams if f in FAMILIES for c in (hours(a.hours) if f == "hours" else FAMILIES[f]())]
     res = run_all(cases, builds, a.workers) if cases else []
     groups = summarize(cases, res, builds)
     extra, fails = [], {n: [] for n in builds}
