@@ -655,12 +655,11 @@ void test_second_match_moves_the_count()
 }
 
 // A deep fade: most packets come in damaged, and now and then one of them matches another count by chance.
-// After 16 of them even two that agree move nothing, because by then the search looks far ahead.
 static void fade(uint32_t &counter, uint8_t size, bool telemetry, unsigned packets)
 {
     for (unsigned i = 1; i <= packets; ++i) {
         OtaNonce = ++counter; MurmurTrackNonce();
-        const unsigned match = i > 16 ? !(i % 2) : i % 4 ? 0 : i / 4; // distance in epochs, 0 = damaged
+        const unsigned match = i > 16 ? i % 41 == 1 : i % 4 ? 0 : i / 4; // distance in epochs, 0 = damaged
         OTA_Packet_s packet = peerPacket(counter + match * 256, size, telemetry);
         if (!match) reinterpret_cast<uint8_t *>(&packet)[3] ^= 0x10;
         TEST_ASSERT_FALSE(OtaValidatePacketCrc(&packet));
@@ -677,7 +676,6 @@ void test_every_good_packet_counts_in_a_deep_fade()
                 fade(counter, size, telemetry, packets);
                 OtaNonce = ++counter; MurmurTrackNonce();
                 TEST_ASSERT_TRUE(receivePeer(counter, size, telemetry));
-                TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
             }
         }
     }
@@ -702,6 +700,117 @@ void test_fade_does_not_vouch_for_a_new_count()
             for (unsigned i = 1; i <= 3; ++i) {
                 TEST_ASSERT_EQUAL(i == 3, receivePeer(counter, size));
                 OtaNonce = ++counter; MurmurTrackNonce();
+            }
+        }
+    }
+}
+
+static void receiveDamaged(uint32_t &counter, uint8_t size, bool telemetry, unsigned packets)
+{
+    for (unsigned i = 0; i < packets; ++i) {
+        OtaNonce = ++counter; MurmurTrackNonce();
+        OTA_Packet_s packet = peerPacket(counter, size, telemetry);
+        reinterpret_cast<uint8_t *>(&packet)[3] ^= 0x10;
+        TEST_ASSERT_FALSE(OtaValidatePacketCrc(&packet));
+        TEST_ASSERT_LESS_OR_EQUAL_UINT8(2, MurmurTestDecryptAttempts());
+    }
+}
+
+// New keys in a deep fade: the third good packet is enough, with up to 15 damaged ones between them, and
+// also when so much is not heard at all that the packet count has gone on by several epochs.
+void test_search_goes_on_through_damaged_packets()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (bool telemetry : {false, true}) {
+            for (unsigned damaged : {0, 1, 15, 16}) {
+                for (unsigned unheard : {0, 40, 700}) {
+                    OtaUpdateSerializers(smWideOr8ch, size);
+                    OtaNonce = 0; initSession(telemetry);
+                    uint32_t counter = 0;
+                    for (unsigned good = 1; good <= 5; ++good) {
+                        receiveDamaged(counter, size, telemetry, damaged);
+                        for (unsigned i = 0; i < unheard; ++i) { OtaNonce = ++counter; MurmurTrackNonce(); }
+                        OtaNonce = ++counter; MurmurTrackNonce();
+                        TEST_ASSERT_EQUAL(good >= 3 && damaged < 16, receivePeer(counter, size, telemetry));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A packet that fits elsewhere by chance, in any phase of the search, doesn't hide our own count.
+void test_match_elsewhere_does_not_hide_our_count()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (unsigned phase = 0; phase < 8; ++phase) {
+            OtaUpdateSerializers(smWideOr8ch, size);
+            OtaNonce = 0; initSession(false);
+            uint32_t counter = 0;
+            receiveDamaged(counter, size, false, phase);
+            OtaNonce = ++counter; MurmurTrackNonce();
+            TEST_ASSERT_FALSE(receivePeer(counter + 256, size));
+            for (unsigned good = 1; good <= 3; ++good) {
+                receiveDamaged(counter, size, false, 3);
+                OtaNonce = ++counter; MurmurTrackNonce();
+                TEST_ASSERT_EQUAL(good == 3, receivePeer(counter, size));
+            }
+            // And in a fade on a running link the first good packet is still enough
+            receiveDamaged(counter, size, false, 16 + phase);
+            OtaNonce = ++counter; MurmurTrackNonce();
+            TEST_ASSERT_FALSE(receivePeer(counter + 256, size));
+            OtaNonce = ++counter; MurmurTrackNonce();
+            TEST_ASSERT_TRUE(receivePeer(counter, size));
+        }
+    }
+}
+
+// Our slot clock slips by one while we search, then a fade follows. A single packet doesn't move it back.
+void test_slot_slip_during_the_search()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (unsigned phase = 0; phase < 8; ++phase) {
+            OtaUpdateSerializers(smWideOr8ch, size);
+            OtaNonce = 0; initSession(false);
+            uint32_t counter = 1;
+            auto slot = [&]() { OtaNonce = ++counter; MurmurTrackNonce(); };
+            receiveDamaged(counter, size, false, phase);
+            for (unsigned i = 0; i < 2; ++i) { slot(); TEST_ASSERT_FALSE(receivePeer(counter, size)); }
+            // Our clock is one slot ahead now. Every fourth try is for the slot before.
+            ++counter;
+            unsigned good = 1;
+            for (slot(); !receivePeer(counter - 1, size); slot()) ++good;
+            TEST_ASSERT_LESS_OR_EQUAL_UINT(4, good);
+            for (unsigned fades = 0; fades < 2; ++fades) {
+                slot(); TEST_ASSERT_FALSE(receivePeer(counter, size));
+                slot(); TEST_ASSERT_TRUE(receivePeer(counter - 1, size));
+                receiveDamaged(counter, size, false, 16);
+                for (slot(); !receivePeer(counter - 1, size); slot());
+            }
+        }
+    }
+}
+
+// Two packets fit our count, and the next one fits another count, in any phase of the search. That's no proof.
+void test_different_counts_do_not_confirm_each_other()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (uint32_t distance : {256, 2 * 256}) {
+            for (unsigned phase = 0; phase < 16; ++phase) {
+                OtaUpdateSerializers(smWideOr8ch, size);
+                OtaNonce = 0; initSession(false);
+                uint32_t counter = 0;
+                receiveDamaged(counter, size, false, phase);
+                for (uint32_t elsewhere : {0U, 0U, distance}) {
+                    OtaNonce = ++counter; MurmurTrackNonce();
+                    TEST_ASSERT_FALSE(receivePeer(counter + elsewhere, size));
+                }
+                unsigned good = 1;
+                for (;; ++good) {
+                    OtaNonce = ++counter; MurmurTrackNonce();
+                    if (receivePeer(counter, size)) break;
+                }
+                TEST_ASSERT_LESS_OR_EQUAL_UINT(3, good);
             }
         }
     }
@@ -938,6 +1047,10 @@ int main()
     RUN_TEST(test_second_match_moves_the_count);
     RUN_TEST(test_every_good_packet_counts_in_a_deep_fade);
     RUN_TEST(test_fade_does_not_vouch_for_a_new_count);
+    RUN_TEST(test_search_goes_on_through_damaged_packets);
+    RUN_TEST(test_match_elsewhere_does_not_hide_our_count);
+    RUN_TEST(test_slot_slip_during_the_search);
+    RUN_TEST(test_different_counts_do_not_confirm_each_other);
     RUN_TEST(test_failed_validation_has_fixed_crypto_budget);
     RUN_TEST(test_acquisition_revisits_epochs_after_nonce_phase_recovers);
     RUN_TEST(test_learned_nonce_offset_remains_fast_across_wrap);

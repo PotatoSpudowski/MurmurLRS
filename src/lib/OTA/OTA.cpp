@@ -42,7 +42,7 @@ static uint8_t murmur_revisit_nonce_offset = 0, murmur_nearby_step = 0;
 static uint8_t murmur_search_step = 0;
 static uint8_t murmur_candidate_nonce_offset = 0;
 static uint32_t murmur_acquire_clock_epoch = 0;
-static uint8_t  murmur_lock_fail_count = 0;
+static uint8_t  murmur_lock_fail_count = 0; // packets in a row that did not fit
 static bool     murmur_count_kept = false; // no lock, but only because of failing packets: our count may still be right
 #define MURMUR_ACQUIRE_THRESHOLD 3
 #define MURMUR_DECRYPT_ATTEMPTS_PER_PACKET 2
@@ -474,6 +474,9 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
     }
     const uint32_t expected = (expected_epoch << 8) | nonce;
     const bool try_shift = murmur_shift_tries;
+    const uint32_t first = (epoch << 8) | candidate_nonce;
+    // While others have to confirm a packet that fitted elsewhere, the second try is for our own count.
+    const bool try_expected = !murmur_epoch_locked && murmur_acquire_count && first != expected;
 #if defined(UNIT_TEST)
     murmur_test_decrypt_attempts = 0;
 #endif
@@ -485,7 +488,9 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
                 --murmur_shift_tries;
                 epoch = (expected + murmur_count_shift) >> 8;
                 candidate_nonce = (uint8_t)(expected + murmur_count_shift);
-            } else if (murmur_is_tx)
+            } else if (try_expected)
+                epoch = expected_epoch;
+            else if (murmur_is_tx)
                 break; // MurmurPoll() searches
             else if (step == 0)
                 epoch = expected_epoch + !(murmur_epoch_locked && murmur_candidate_nonce_offset);
@@ -532,14 +537,15 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
 #endif
         if (!murmur_decrypt_packet(murmur_receive_key, candidate, ad_header, direction,
                                   payload, payload_len, received_mac, mac_bits)) continue;
+        const bool kept = !murmur_epoch_locked && murmur_count_kept && candidate == expected;
         // On the TX a match at the second attempt is the third packet with this distance.
-        if (murmur_epoch_locked || (murmur_is_tx && attempt) || (murmur_count_kept && candidate == expected)) {
+        if (murmur_epoch_locked || (murmur_is_tx && attempt) || kept) {
             murmur_replay_t replay = murmur_replay_state;
             if (!murmur_replay_check(&replay, candidate)) return false;
             // A damaged packet can match by chance. That must not move our count: the next packets would
             // look like old ones, for up to 1280 of them. So a second packet has to match there, too
             // (with Gemini both radios receive the same one).
-            if (attempt && (!try_shift || candidate == murmur_found_counter)) {
+            if (attempt && !kept && (!try_shift || candidate == murmur_found_counter)) {
                 murmur_found_counter = candidate;
                 murmur_count_shift = candidate - expected;
                 murmur_shift_tries = 8;
@@ -555,8 +561,9 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
             if (murmur_link) murmur_link->authenticated();
             return true;
         }
-        if (!murmur_acquire_count ||
-            (epoch != murmur_acquire_epoch && epoch != murmur_acquire_epoch + 1)) {
+        // Only packets with the same distance to our slot count confirm each other. One slot more or less is
+        // our own slot clock falling into step.
+        if (!murmur_acquire_count || candidate - first + 1 > 2) {
             murmur_acquire_count = 0;
             murmur_acquire_replay = murmur_replay_state;
         }
@@ -565,12 +572,12 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
         murmur_candidate_nonce_offset = (uint8_t)(nonce - candidate_nonce);
         murmur_acquire_clock_epoch = expected_epoch -
             (nonce < murmur_candidate_nonce_offset && expected_epoch > 0);
+        murmur_lock_fail_count = 0;
         if (++murmur_acquire_count < MURMUR_ACQUIRE_THRESHOLD) return false;
         murmur_nonce_epoch = epoch;
         murmur_prev_nonce = candidate_nonce;
         murmur_epoch_locked = true;
         MurmurForgetUnmatched();
-        murmur_lock_fail_count = 0;
         murmur_replay_state = murmur_acquire_replay;
         if (murmur_link) murmur_link->authenticated();
         return true;
@@ -591,12 +598,13 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
             packet.waiting = true;
         }
     }
-    murmur_acquire_count = 0;
-    if (murmur_epoch_locked && ++murmur_lock_fail_count >= MURMUR_LOCK_FAIL_MAX) {
+    if ((murmur_epoch_locked || murmur_acquire_count) && ++murmur_lock_fail_count >= MURMUR_LOCK_FAIL_MAX) {
         // In a deep fade that takes no more than damaged packets, and three good ones in a row are rare there.
-        // So we search from now on, but still take every packet that fits our count.
+        // So we search from now on, but still take every packet that fits our count. For the same reason a
+        // single damaged packet doesn't end the search around one that fitted.
+        if (murmur_epoch_locked) murmur_count_kept = true;
         murmur_epoch_locked = false;
-        murmur_count_kept = true;
+        murmur_acquire_count = 0;
         murmur_lock_fail_count = 0;
     }
     return false;

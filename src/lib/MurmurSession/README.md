@@ -152,10 +152,13 @@ structural bounds, not measurements of device execution time.
 - RX marks a control connection established only after authenticated data, and
   SYNC and session fragments do not refresh its control-link timeout.
   Installing a new session clears channel assembly to avoid mixing old channels.
-- Counter acquisition requires three distinct authenticated packets in the same
-  or successive epochs, accommodating sparse telemetry. Each search revisits the
-  last known neighborhood alongside a bounded forward scan, so a damaged first
-  packet cannot strand a new peer far from epoch zero. Once acquired, the count
+- Counter acquisition requires three distinct authenticated packets with the
+  same distance to the own slot count. Fewer than sixteen failing packets in a
+  row between them don't start it over: in a deep fade three good packets in a row
+  are rare. Each search revisits the last known neighborhood alongside a bounded
+  forward scan, so a damaged first packet cannot strand a new peer far from epoch
+  zero. While others have to confirm a match elsewhere, the expected count is
+  tried as well, because that match may be chance. Once acquired, the count
   moves elsewhere only when two different packets match there, because a damaged
   packet matches some count by chance now and then. Sixteen failing packets in a
   row start the search again. A packet that fits the expected count is still
