@@ -225,6 +225,13 @@ const SimRate *find_rate(const char *family, const char *rate)
 
 double fspl(double km, double mhz) { return 20 * log10(std::max(km, 0.001)) + 20 * log10(mhz) + 32.44; }
 
+// Share of the packets that a radio hears at this margin over the rate's sensitivity, and share of those without wrong
+// bits. Set to measured values: 1% are lost at the sensitivity (SX1280 data sheet), 3 dB below it 82.5% are heard and
+// 77% are good (ELRS, five hours at -108 dBm, see flip_bits). README.md has the table and the sources.
+double heard_share(double margin) { return 1 / (1 + exp(-1.116 * (margin + 4.39))); }
+double good_share(double margin) { return 1 / (1 + exp(-1.116 * (margin + 5.36))); }
+constexpr double kHalfLostDb = -4; // margin where half of the packets arrive without wrong bits
+
 struct Result {
     std::string firmware;
     uint32_t rc_frames = 0, expected = 0, gaps_over_500 = 0, failsafes = 0, key_drops = 0, sessions = 0;
@@ -247,7 +254,7 @@ struct Result {
 class Sim {
 public:
     Sim(const Options &o, const Preset &p, const Setup &su, bool murmur)
-        : o_(o), p_(p), su_(su), murmur_(murmur), rng_(o.seed)
+        : o_(o), p_(p), su_(su), murmur_(murmur), rng_(o.seed), damage_rng_(o.seed + 0x5eedULL), fade_rng_(o.seed + 0xfadeULL)
     {
         up_ = find_rate(p.tx_family, p.rate);
         rx_rate_ = find_rate(p.rx_family, p.rate);
@@ -345,12 +352,12 @@ public:
     // Uplink budget at which half the packets arrive, in km of free space plus env loss.
     double uplink_limit_km() const
     {
-        const double budget = tx_dbm_ + 2 * o_.gain - rx_rate_->sensitivity_dbm - o_.env_loss;
+        const double budget = tx_dbm_ + 2 * o_.gain - rx_rate_->sensitivity_dbm - kHalfLostDb - o_.env_loss;
         return pow(10, (budget - 20 * log10(p_.mhz) - 32.44) / 20);
     }
     double downlink_limit_km() const
     {
-        const double budget = rx_dbm_ + 2 * o_.gain - up_->sensitivity_dbm - o_.env_loss;
+        const double budget = rx_dbm_ + 2 * o_.gain - up_->sensitivity_dbm - kHalfLostDb - o_.env_loss;
         return pow(10, (budget - 20 * log10(p_.mhz) - 32.44) / 20);
     }
 
@@ -370,7 +377,7 @@ public:
         const bool geometry = sc == "range";
         const double max_km = o_.max_km > 0 ? o_.max_km : 1.3 * uplink_limit_km();
         const uint64_t duration_us = (uint64_t)(duration * 1e6);
-        std::normal_distribution<double> norm(0, 1);
+        std::normal_distribution<double> norm(0, 1), slow(0, 1);
         std::uniform_real_distribution<double> uni(0, 1);
         double shadow = 0, next_shadow = 0, next_branch = 0;
         uint32_t last_frames = 0, last_rc_ms = 0, up_sent = 0, up_got = 0, dn_sent = 0, dn_got = 0;
@@ -407,14 +414,14 @@ public:
             const FaultEffects fx = apply_faults(t, interval, ms_tx, ms_rx, ts, rs);
             if (geometry && t >= next_shadow) {
                 const double a = exp(-0.1 / o_.shadow_tau);
-                shadow = a * shadow + sqrt(1 - a * a) * o_.shadow_db * norm(rng_);
+                shadow = a * shadow + sqrt(1 - a * a) * o_.shadow_db * slow(fade_rng_);
                 next_shadow += 0.1;
             }
             const double km = geometry ? std::max(0.05, max_km * sin(M_PI * t / duration)) : 0.1;
             if (geometry && t >= next_branch) {
                 // Per-antenna / per-frequency slow fading (polarisation, pattern, multipath).
                 const double a = exp(-0.1 / 0.5);
-                for (double &b : branch) b = a * b + sqrt(1 - a * a) * 3.0 * norm(rng_);
+                for (double &b : branch) b = a * b + sqrt(1 - a * a) * 3.0 * slow(fade_rng_);
                 next_branch += 0.1;
             }
             const double path_a = fspl(km, p_.mhz) + o_.env_loss - shadow;
@@ -453,7 +460,7 @@ public:
             // One RF trial per receiving radio. Branch k of a direction uses slow-fade
             // branch[k] (uplink) or branch[2 + k] (downlink); Gemini branch 1 is the
             // second frequency. Delivery also needs the radio on the sender's channel.
-            auto trial = [&](bool uplink, int k, int channel) {
+            auto trial = [&](bool uplink, int k, int channel, bool &damaged) {
                 const bool second = su_.gemini && k == 1;
                 const double m = uplink ? (second ? m_up_b : m_up) : (second ? m_dn_b : m_dn);
                 if (fx.lost[uplink ? 0 : 1]) return false;
@@ -463,7 +470,9 @@ public:
                 if (sc == "downlink-loss") return uni(rng_) >= (uplink ? o_.ul_loss : o_.dl_loss);
                 if (window && (sc == "full-blackout" || (!uplink && sc == "blackout"))) return false;
                 const double fade = geometry ? branch[(uplink ? 0 : 2) + k] + o_.fast_db * norm(rng_) : 0;
-                return uni(rng_) < 1 / (1 + exp(-(m + fade)));
+                const double heard = heard_share(m + fade), luck = uni(rng_);
+                damaged = luck >= heard * good_share(m + fade);
+                return luck < heard;
             };
             // RC frames are delivered synchronously by receive(). Only this slot's
             // uplink can account for a wrong frame decoded from injected junk or a damaged packet.
@@ -477,9 +486,10 @@ public:
                     if (uplink && su_.rx_switch && k != rx_ant_) continue;
                     const bool second = su_.gemini && k == 1;
                     const int to_ch = second ? to.api->channel2() : to.api->channel();
-                    if (trial(uplink, k, to_ch) && same_rate) {
+                    bool damaged = false;
+                    if (trial(uplink, k, to_ch, damaged) && same_rate) {
                         const double damage = fx.damage_p[uplink ? 0 : 1];
-                        const bool damaged = damage > 0 && uni(*fx.damage_rng) < damage;
+                        damaged |= damage > 0 && uni(*fx.damage_rng) < damage;
                         rf |= !damaged;
                         const bool on = to_ch == (second ? from.api->channel2() : from.api->channel());
                         if (on) pkt[k] = second ? b : a;
@@ -692,6 +702,7 @@ public:
     FaultEffects apply_faults(double t, uint32_t interval, uint32_t ms_tx, uint32_t ms_rx, const EpStatus &ts, const EpStatus &rs)
     {
         FaultEffects fx;
+        fx.damage_rng = &damage_rng_;
         for (auto &f : faults_) {
             const bool active = t >= f.at && t < f.at + f.len;
             if (active && !f.logged && (f.type == "loss" || f.type == "stall" || f.type == "junk" || f.type == "pilot2")) {
@@ -785,7 +796,7 @@ private:
     double mhz_b_;
     double branch[4] = {0, 0, 0, 0};
     int rx_ant_ = 0;
-    std::mt19937_64 rng_;
+    std::mt19937_64 rng_, damage_rng_, fade_rng_; // fading has its own, so that every build flies through the same
     const SimRate *up_, *rx_rate_;
     Endpoint tx_, rx_;
     double tx_dbm_, rx_dbm_;

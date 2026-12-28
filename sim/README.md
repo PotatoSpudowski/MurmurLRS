@@ -13,7 +13,7 @@ Runs a MurmurLRS (or stock ExpressLRS) transmitter and receiver against each oth
 | Which packet goes out in each slot, SYNC timing, telemetry slots, RX connection states and failsafe | Modelled in `endpoint.cpp`, following `tx_main.cpp` and `rx_main.cpp`; each rule names its firmware function. The Makefile reads from `tx_main.cpp` how the transmitter repeats SYNCs around a rate change and when telemetry is overdue, and how long it looks for the receiver on each rate when the rate is changed right after a restart |
 | Saving settings | Modelled in `endpoint.cpp`: the flash write blocks that end's main loop and radio. Both ends save a new packet rate, and the receiver also saves its power-on counter on the first SYNC after a restart. `murmurSaveTentative()` keeps the new connection meanwhile, without it the receiver drops it. `--tx-save-ms` (default 5, about what an ESP32 needs for one entry) and `--rx-save-ms` (default 35, an ESP8285 rewriting a flash sector) |
 | How the receiver looks for the transmitter's packet rate | Modelled in `endpoint.cpp`, following `cycleRfMode()`. The Makefile reads its rules and waiting times from `rx_main.cpp`. Only two rates exist here, the current one and `--alt-rate`. A real receiver that has restarted searches up to 20, so if it leaves the right one, it needs much longer to come back than it does here |
-| Radio channel | Modelled in `linksim.cpp`: free-space path loss plus environment loss, shared shadowing, slow fading per antenna or frequency, per-packet fading, a logistic packet-error curve around the rate's sensitivity. A packet arrives intact or not at all, wrong bits come only from the `damage` and `junk` faults |
+| Radio channel | Modelled in `linksim.cpp`: free-space path loss plus environment loss, shared shadowing, slow fading per antenna or frequency, per-packet fading, a packet-error curve around the rate's sensitivity set to [measured values](#radio-model). At the edge of range some packets arrive with wrong bits |
 | Dual radios | Modelled in `linksim.cpp` and `endpoint.cpp`: one RF trial per receiving radio, interrupt order, and the second-packet check of `CheckForSecondPacket()` |
 
 Each endpoint is a shared library with its own copy of the firmware globals, so TX and RX run in one process without touching each other's state. The simulator compares CH1–12 with the transmitted values, allowing for quantization. CH6–12 have distinct fixed values so a switch in the wrong channel is detectable. The comparison skips the first second after a detected rate change while auxiliary channels refill.
@@ -43,7 +43,7 @@ The endpoint libraries use `MURMUR_BINDING_PHRASE` if set. Unset it to use the p
 
 Both endpoint builds share the working tree’s simulator, scheduling model and generated rate tables. The Makefile extracts a few RX and TX settings from each revision, but edits to the firmware main loops are not automatically simulated. Check model parity before drawing conclusions about changes there.
 
-To investigate a range result, run the same preset and antenna setup over more paired seeds. The full benchmark still uses five seeds. These commands use the same comparison rule and save the per-seed results separately in `results/range-*.json`.
+To investigate a range result, run the same preset and antenna setup over more paired seeds. The full benchmark still uses five seeds, whose mean differs by 1 to 2 s between two builds by chance. These commands use the same comparison rule and save the per-seed results separately in `results/range-*.json`.
 
 ```sh
 python3 -I run_benchmarks.py --range-check v12-xr4-900 true --seeds 5
@@ -71,6 +71,24 @@ python3 -I run_benchmarks.py --range-check v12-xr4-900 gemini --seeds 50
 | `xband` | Gemini with 900 MHz and 2.4 GHz at once (Xband rates only) | same |
 
 `--family F --rate RATE_...` runs any row of the rate tables (`--list` shows them) with the same family at both ends, 1 W TX and 100 mW telemetry. `--channels N` sets the number of hop channels, which depends on the region: 13 for EU868, 20 for AU915. The default is 40 (FCC915), or 80 on 2.4 GHz.
+
+## Radio model
+
+How far the received signal is above or below the sensitivity in `src/src/common.cpp` decides how many packets arrive. Two curves, the same for every packet rate, give the share that a radio hears and the share of those without wrong bits:
+
+| Signal against the sensitivity | Good | With wrong bits | Not heard | Measured |
+| --- | --- | --- | --- | --- |
+| 0 dB | 99% | 0.3% | 0.7% | 1% lost: [SX1280 data sheet](https://www.mouser.com/datasheet/2/761/DS_SX1280-1_V2.2-1511144.pdf) |
+| −3 dB | 77% | 5.5% | 17.5% | the same: [ELRS, five hours at −108 dBm](https://www.expresslrs.org/software/testing/crc-testing/), compared with an hour at −100 dBm |
+| −4 dB | 50% | 11% | 39% | |
+| −5 dB | 20% | 14% | 66% | |
+| −6 dB | 5% | 9% | 86% | |
+
+From 96% to 4% good packets it takes 4.8 dB. A [test with an LR1121](https://stuartsprojects.github.io/2025/10/09/LoRa-SX1262-vs-LR1121-for-868Mhz.html) took 6 dB, a [simulation of SF5 to SF10](https://www.tkn.tu-berlin.de/bib/roesler2026open-source/roesler2026open-source.pdf) 4 to 6 dB. How many bits are wrong follows ELRS's count. Below −3 dB the share of damaged packets comes from the curves alone, not from a measurement.
+
+`--env-loss` (default 25 dB) stands for all that free space doesn't have: ground, trees, the aircraft itself, antennas that don't point at each other. The [ELRS distance records](https://www.expresslrs.org/info/long-range/) that ended in a failsafe fit 3 to 18 dB.
+
+Fading has its own random numbers, so with the same seed every build flies through the same fades.
 
 ## Scenarios
 
