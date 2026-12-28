@@ -43,6 +43,14 @@ The endpoint libraries use `MURMUR_BINDING_PHRASE` if set. Unset it to use the p
 
 Both endpoint builds share the working tree’s simulator, scheduling model and generated rate tables. The Makefile extracts a few RX settings from each revision, but edits to the firmware main loops are not automatically simulated. Check model parity before drawing conclusions about changes there.
 
+To investigate a range result, run the same preset and antenna setup over more paired seeds. The full benchmark still uses five seeds. These commands use the same comparison rule and save the per-seed results separately in `results/range-*.json`.
+
+```sh
+python3 -I run_benchmarks.py --range-check v12-xr4-900 true --seeds 5
+python3 -I run_benchmarks.py --range-check v12-xr4-900 true --seeds 50
+python3 -I run_benchmarks.py --range-check v12-xr4-900 gemini --seeds 50
+```
+
 ## Presets
 
 | Preset | Hardware | Rate |

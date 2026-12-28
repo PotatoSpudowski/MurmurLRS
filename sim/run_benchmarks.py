@@ -10,6 +10,7 @@ see `make baseline`) and MurmurLRS built from the working tree ("after").
   modes.md      every packet rate of every radio family, with single antenna,
                 antenna diversity, true diversity, Gemini and Gemini Xband
 """
+import argparse
 import json
 import math
 import statistics
@@ -320,10 +321,44 @@ def matrix(cases, title):
     return md
 
 
+def range_check(preset, setup, count):
+    """Rerun one out-and-back comparison without overwriting the full benchmark."""
+    def one(seed):
+        return run("--preset", preset, "--setup", setup, "--scenario", "range", "--seed", seed)
+
+    rows = keep(list(TASKS.map(one, range(1, count + 1))))
+    name = f"{preset}-{setup}-{count}"
+    path = OUT / f"range-{name}.json"
+    path.write_text(json.dumps(rows, indent=1))
+    compare(name, rows, slack=1)
+    diffs = [r["after"]["no_control_s"] - r["before"]["no_control_s"] for r in rows]
+    print(f"{name}, mean seconds without control over {count} paired seeds")
+    for fw in ("stock", "before", "after"):
+        print(f"  {fw}: {mean(rows, fw, 'no_control_s'):.3f}")
+    print(f"Working tree worse on {sum(d > 0 for d in diffs)}, better on {sum(d < 0 for d in diffs)}, "
+          f"tied on {diffs.count(0)}. Wrote {path}")
+    for problem in WORSE:
+        print(problem)
+    return 1 if WORSE else 0
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--range-check", nargs=2, metavar=("PRESET", "SETUP"),
+                        help="repeat one out-and-back comparison, starting at seed 1")
+    parser.add_argument("--seeds", type=int, help="number of paired seeds for --range-check (default 50)")
+    args = parser.parse_args()
+    if args.seeds is not None and (not args.range_check or args.seeds < 1):
+        parser.error("--seeds requires --range-check and a positive count")
+    if args.range_check:
+        preset, setup = args.range_check
+        if preset not in NAMES or setup not in ("single", "switch", "true", "gemini"):
+            parser.error("use a named preset and single, switch, true or gemini")
     if not (BASELINE / "ep_tx_murmur.so").exists():
         sys.exit("build/baseline is missing: run `make baseline` first")
     OUT.mkdir(exist_ok=True)
+    if args.range_check:
+        return range_check(preset, setup, args.seeds or 50)
     md = benchmark()
     mm = modes()
     pp = pairs()
