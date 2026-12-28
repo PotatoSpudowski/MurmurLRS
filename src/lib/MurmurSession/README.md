@@ -4,9 +4,10 @@ This module implements the authenticated handshake and message framing used by
 [MurmurLink](../MurmurLink/) and the firmware's OTA callbacks. Each handshake is
 an ephemeral X25519 key exchange authenticated with the pair's pre-shared key
 (PSK). TX/RX install separate traffic keys, derived from the X25519 shared
-secret and the PSK, only after both have proven the exchange, and then erase
-everything the keys were derived from. Hardware entropy is collected at boot;
-handshake cryptography runs in the main loop.
+secret and the PSK, only after both have proven the exchange. They then erase
+the ephemeral private key and shared secret for that exchange. Both endpoints
+retain the PSK for future handshakes. Hardware entropy is collected at boot.
+Handshake cryptography runs in the main loop.
 
 ## Threat model and prerequisites
 
@@ -30,8 +31,8 @@ Each exchange uses fresh X25519 key pairs ([RFC 7748](https://www.rfc-editor.org
 Traffic keys come from the X25519 shared secret and the PSK together, so a
 recorded handshake plus the PSK learned later is not enough to recover them:
 that also takes one of the two ephemeral secrets, which exist only in RAM and
-are erased when the exchange completes. What remains afterwards is public (both
-public keys) or in use (the session's traffic keys).
+are erased when the exchange completes. The endpoints retain the public keys,
+the current traffic keys and the PSK.
 
 Limits:
 
@@ -180,6 +181,8 @@ interrupt and does not wait for it. Each side computes two scalar
 multiplications per exchange: its key pair, in advance, and the shared secret,
 which the RX starts as soon as it answers a HELLO and the TX as soon as it
 receives REPLY. Both mostly overlap the radio transfer of the messages.
+
+### Reboot recovery
 
 The handshake takes longer than version 1 mostly because its messages carry
 32-byte public keys. Median extra time to recover from a reboot of either end,

@@ -19,7 +19,7 @@ MurmurLRS is an open-source radio-link security project that adds Ascon-128 pack
 ## Quick facts
 
 - **What it is:** encrypted and authenticated ExpressLRS for FPV and RC links. It uses Ascon-128 AEAD, 14-bit tags for standard packets, 16-bit tags for full-resolution packets, keyed frequency hopping (FHSSv2), a replay window, and authenticated session keys.
-- **Compatibility:** based on **ExpressLRS 4.1.0 plus later upstream changes** (not 3.x). It is **not over-the-air compatible with stock ExpressLRS**. **Upgrade TX and RX together.** The v0.11.0 SYNC and handshake formats are incompatible with earlier releases, and the handshake changed again after v0.11.0. Use the bundled Lua script.
+- **Compatibility:** based on **ExpressLRS 4.1.0 plus later upstream changes** (not 3.x). It is **not over-the-air compatible with stock ExpressLRS**. **Upgrade TX and RX together.** This branch uses the version 2 handshake. It cannot connect to a v0.11.0 device, even with the same binding phrase. Use the bundled Lua script.
 - **Hardware:** same radio families as ExpressLRS. ESP32, ESP32-S3, ESP32-C3, ESP8285, SX127x, SX1280, LR1121, and LR2021.
 - **Install:** point the ELRS Configurator **Local** tab at `src/`, set a strong random binding phrase, then flash TX and RX. You can also build a matching pair with `tools/build_pair.py`.
 - **Status:** [v0.11.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.11.0) source release, in active development. Protocol limits are listed under [Security limits](#security-limits).
@@ -36,7 +36,7 @@ Use the same MurmurLRS revision, binding phrase, and compatible RF settings on b
 ### Implemented
 
 - **Control during telemetry loss.** Once the link is established, the transmitter keeps sending RC commands if telemetry stops. Startup and recovery after a reboot still require a working return link. Recovery can take several seconds.
-- **Faster session setup.** The handshake uses 29 packets before retries, down from 40 before v0.11.0. The receiver retains partial messages across interruptions, and the transmitter restarts an interrupted exchange when it detects another receiver reboot.
+- **Session setup.** The version 2 handshake uses 29 packets before retries, up from 22 in v0.11.0. Reconnecting can take longer, especially at low packet rates. See the [simulated reboot results](src/lib/MurmurSession/README.md#reboot-recovery). The receiver retains partial messages across interruptions, and the transmitter restarts an interrupted exchange when it detects another receiver reboot.
 - **Forward secrecy.** Each session's keys come from an ephemeral X25519 key exchange, authenticated with the binding-phrase key and combined with it. Both ends erase the ephemeral secrets once the session starts, so a binding phrase or flash dump obtained later does not decrypt recorded traffic. See the [session protocol](src/lib/MurmurSession/README.md#forward-secrecy) for its limits.
 - **Authenticated SYNC.** The receiver checks a keyed tag before acting on SYNC packets. While recent authenticated data confirms its timing and hop position, it ignores conflicting timing or hop updates.
 - **Gemini telemetry.** Both radios send the same encrypted telemetry packet. This keeps the counters aligned and reduces the maximum payload per telemetry slot compared with split transmission.
@@ -99,7 +99,9 @@ Supply `MURMUR_BINDING_PHRASE` through your local environment; optionally supply
 
 [MurmurLRS v0.11.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.11.0) is a source release; see the [changelog](CHANGELOG.md) for changes and compatibility requirements. CI checks use public fixture credentials and verify compilation; they are not privately provisioned device builds. See [release policy](RELEASING.md) for the distinction between commits, builds, and releases.
 
-**Migration.** Rebuild and flash both endpoints from v0.11.0. A v0.10.0 device cannot connect to a v0.11.0 peer. The full-phrase key format is incompatible with older UID-derived firmware, even for the same phrase. Changing the phrase in the device's WiFi UI changes ELRS binding settings but does not replace the compiled encryption key; rebuild both endpoints to change that key. Firmware images and build directories contain the key and must be treated as secret.
+**Upgrading from v0.11.0 or earlier.** Build the transmitter and receiver from the same revision of this branch with the same binding phrase. Flash both endpoints before testing the link. The version 2 handshake has no fallback to version 1. If you roll back, restore both endpoints to the same earlier release.
+
+The full-phrase key format is incompatible with older UID-derived firmware, even for the same phrase. Changing the phrase in the device's WiFi UI changes ELRS binding settings but does not replace the compiled encryption key; rebuild both endpoints to change that key. Firmware images and build directories contain the key and must be treated as secret.
 
 **Wi-Fi management:** encrypted builds leave Wi-Fi management disabled unless a separate random 32-character hexadecimal `MURMUR_WIFI_PASSWORD` is provisioned in the build environment. When enabled, connect directly to the device's protected AP using that credential, then log in to the web interface as `admin` with the same credential. Home-network mode, firmware download, TCP/MSP bridging, and UDP joystick services are disabled in encrypted builds. Wired updates remain available. See [management access](src/lib/MurmurSession/README.md#wi-fi-management).
 
