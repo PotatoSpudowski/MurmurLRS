@@ -33,7 +33,7 @@ void hwTimer::init(void (*callbackTick)(), void (*callbackTock)())
     running = false;
 }
 
-void hwTimer::stop()
+void ICACHE_RAM_ATTR hwTimer::stop()
 {
     if (running)
     {

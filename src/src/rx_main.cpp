@@ -860,6 +860,7 @@ void ICACHE_RAM_ATTR HWtimerCallbackTock()
 static volatile bool murmurSavedAhead; // the saved rate was only announced, the TX has not been heard there yet
 static bool murmurSavedTooLate; // the TX did not turn up on such a rate in time, so don't save ahead again
 static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResyncCounter()
+static volatile uint32_t murmurTentativeMillis; // when a SYNC started this connection
 static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, other rate the TX may be on
 static bool murmurAltIsOld; // the other rate is the one we came from, not one a SYNC moved us to
 static uint8_t murmurSeenRate; // rate the locked-rate fallback last saw
@@ -995,6 +996,7 @@ void ICACHE_RAM_ATTR TentativeConnection(unsigned long now)
 {
 #if defined(MURMUR_ENCRYPT)
     murmurConnectionEnds();
+    murmurTentativeMillis = now;
 #endif
     PFDloop.reset();
     setConnectionState(tentative);
@@ -1439,6 +1441,10 @@ bool ICACHE_RAM_ATTR RXdoneISR(SX12xxDriverCommon::rx_status const status)
         if (doStartTimer)
         {
             doStartTimer = false;
+            // When the TX has restarted, the timer of the lost connection can still run, with slots that start
+            // at another time than the new ones. At 1:2 no packet would come through to correct that.
+            hwTimer::stop();
+            hwTimer::phaseShift(0);
             hwTimer::resume(); // will throw an interrupt immediately
         }
 
@@ -2557,12 +2563,14 @@ void loop()
         LostConnection(true);
     }
 
-    if (
+    // The state comes first: a SYNC in between would otherwise start a connection with the times of the one before
+    if ((connectionState == tentative) &&
 #if defined(MURMUR_ENCRYPT)
-        MurmurHasAuthenticatedData() &&
+        // Since the SYNC, not from a connection before it. That one is about to time out if the TX has restarted
+        MurmurHasAuthenticatedData() && (int32_t)(LastValidPacket - murmurTentativeMillis) >= 0 &&
         (now - LastValidPacket <= ExpressLRS_currAirRate_RFperfParams->DisconnectTimeoutMs) &&
 #endif
-        (connectionState == tentative) && (abs(LPF_OffsetDx.value()) <= 10) && (LPF_Offset.value() < 100) && (LQCalc.getLQRaw() > minLqForChaos())) //detects when we are connected
+        (abs(LPF_OffsetDx.value()) <= 10) && (LPF_Offset.value() < 100) && (LQCalc.getLQRaw() > minLqForChaos())) //detects when we are connected
     {
         GotConnection(now);
     }
