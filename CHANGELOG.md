@@ -13,6 +13,7 @@ All notable changes to MurmurLRS are documented here.
 - Fix control that sometimes came back about 2 s later than it could after a transmitter restart. The receiver had heard the transmitter early, but still used the slot timing and the timeout of the old connection.
 - Fix control that stayed away for up to 6 s after a signal loss of about 1 to 2.5 s at fast packet rates.
 - Fix switch positions that could show up in the neighbouring channel after a signal loss in Wide switch mode.
+- Fix control that could stay away for up to 9 s at the edge of range, about once in 1 to 8 hours of flight there, depending on the packet rate. A damaged packet could match a later packet count by chance, and the receiver then refused the good ones as too old.
 
 ## v0.11.0 (2026-12-23)
 

@@ -577,6 +577,83 @@ void test_learned_nonce_offset_remains_fast_across_wrap()
     }
 }
 
+static uint32_t lockReceiver(uint8_t size)
+{
+    OtaUpdateSerializers(smWideOr8ch, size);
+    OtaNonce = 0; initSession(false);
+    uint32_t counter = 0;
+    for (; counter < 600; ++counter) {
+        OtaNonce = counter; MurmurTrackNonce();
+        TEST_ASSERT_EQUAL(counter >= 2, receivePeer(counter, size));
+    }
+    return counter;
+}
+
+// At the edge of range damaged packets come in, and one in some thousands matches another count by chance.
+// It carries no control data, and the real packets that follow must not look like old ones.
+void test_one_match_elsewhere_does_not_move_the_count()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (int distance : {-1, 256, 2 * 256, 5 * 256}) {
+            uint32_t counter = lockReceiver(size);
+            auto slot = [&]() { OtaNonce = ++counter; MurmurTrackNonce(); };
+            // The search takes 64 packets to try all its counts
+            for (unsigned i = 0; i < 130; ++i) {
+                slot(); // nothing heard
+                slot();
+                TEST_ASSERT_FALSE(receivePeer(counter + distance, size));
+                // With Gemini the other radio can have the same packet
+                if (i & 1) TEST_ASSERT_FALSE(receivePeer(counter + distance, size));
+                slot();
+                TEST_ASSERT_TRUE(receivePeer(counter, size));
+                TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
+            }
+        }
+    }
+}
+
+// The TX has moved its count, or our slot clock has slipped: how many good packets does the RX need to follow?
+static unsigned followCount(uint8_t size, int distance, unsigned replayed, unsigned damagedBefore)
+{
+    uint32_t counter = lockReceiver(size);
+    auto slot = [&]() { OtaNonce = counter; MurmurTrackNonce(); };
+    unsigned good = 1;
+    for (;; ++good, ++counter) {
+        TEST_ASSERT_LESS_OR_EQUAL_UINT(9, good);
+        for (unsigned i = 0; i < replayed; ++i, ++counter) {
+            slot();
+            TEST_ASSERT_FALSE(receivePeer(counter - 256, size));
+        }
+        for (unsigned i = 0; i < 5 && good == damagedBefore; ++i, ++counter) {
+            slot();
+            OTA_Packet_s packet = peerPacket(counter + distance, size);
+            reinterpret_cast<uint8_t *>(&packet)[3] ^= 0x10;
+            TEST_ASSERT_FALSE(OtaValidatePacketCrc(&packet));
+        }
+        slot();
+        if (receivePeer(counter + distance, size)) break;
+    }
+    for (unsigned i = 0; i < 300; ++i) {
+        ++counter; slot();
+        TEST_ASSERT_TRUE(receivePeer(counter + distance, size));
+        TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
+    }
+    return good;
+}
+
+void test_second_match_moves_the_count()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (int distance : {-1, 256}) {
+            // The search gets there within 8 packets, and the next good one confirms it.
+            const unsigned good = followCount(size, distance, 0, 0);
+            TEST_ASSERT_GREATER_THAN_UINT(1, good);
+            TEST_ASSERT_EQUAL_UINT(good, followCount(size, distance, 0, good));
+            followCount(size, distance, 2, 0);
+        }
+    }
+}
+
 void test_failed_validation_has_fixed_crypto_budget()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
@@ -804,6 +881,8 @@ int main()
     RUN_TEST(test_resync_after_long_disconnect_acquires_quickly);
     RUN_TEST(test_cleartext_sync_is_discovery_only);
     RUN_TEST(test_rate_recovery_preserves_live_history_with_clock_overshoot);
+    RUN_TEST(test_one_match_elsewhere_does_not_move_the_count);
+    RUN_TEST(test_second_match_moves_the_count);
     RUN_TEST(test_failed_validation_has_fixed_crypto_budget);
     RUN_TEST(test_acquisition_revisits_epochs_after_nonce_phase_recovers);
     RUN_TEST(test_learned_nonce_offset_remains_fast_across_wrap);

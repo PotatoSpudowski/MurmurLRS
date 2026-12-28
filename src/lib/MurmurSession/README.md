@@ -155,7 +155,9 @@ structural bounds, not measurements of device execution time.
 - Counter acquisition requires three distinct authenticated packets in the same
   or successive epochs, accommodating sparse telemetry. Each search revisits the
   last known neighborhood alongside a bounded forward scan, so a damaged first
-  packet cannot strand a new peer far from epoch zero.
+  packet cannot strand a new peer far from epoch zero. Once acquired, the count
+  moves elsewhere only when two different packets match there, because a damaged
+  packet matches some count by chance now and then.
 
 ## Boot entropy
 
