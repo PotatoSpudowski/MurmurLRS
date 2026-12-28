@@ -135,11 +135,15 @@ void MurmurLink::poll(uint32_t now)
     const bool probe = ready && (idle || stray) && now - lastGood_ >= 1000 &&
                        (pairWait_ || !probing || lost || now - lastStart_ >= 10000) &&
                        (!noEntropy_ || now - lastStart_ >= 10000);
-    if (tx_ && (startState_ != StartState::Done || restart || probe || (!ready && (lost || now - lastStart_ >= 10000)))) {
+    // After Busy, work() advances the pair below. Re-entering start() just
+    // drops the same exchange again. An explicit restart still takes priority.
+    const bool waiting = (startState_ == StartState::Pending || pairWait_) && session_.busy();
+    const bool due = startState_ != StartState::Done || probe || (!ready && (lost || now - lastStart_ >= 10000));
+    if (tx_ && (restart || (due && !waiting))) {
         const uint8_t result = session_.start(out);
         const bool busy = result & MurmurSession::Busy, sent = result & MurmurSession::Send;
         // Busy: the new exchange's key pair is still being computed, a slice per loop
-        // (below), so ask again on the next loop. start() has dropped the previous
+        // (below), so retry once it finishes. start() has dropped the previous
         // exchange: stop sending it, so the RX cannot complete it now. A probe stays
         // due and keeps the keys, RC and probe state meanwhile, so the TLM ratio
         // changes once, when the HELLO goes out.

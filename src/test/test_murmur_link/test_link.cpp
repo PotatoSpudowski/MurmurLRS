@@ -476,6 +476,22 @@ void test_periodic_frame_loss_does_not_starve_same_fragment() {
     TEST_ASSERT_TRUE(p.tx->ready()); TEST_ASSERT_TRUE(p.rx->ready());
 }
 
+// A restart during a sliced start must invalidate immediately even while
+// start() is waiting for the current computation to finish.
+void test_restart_during_sliced_start() {
+    Pair p;
+    p.tx->setWorkPerPoll(10);
+    for (unsigned i=0;i<20;++i) p.step();
+    TEST_ASSERT_EQUAL(1,txInvalidations);
+    p.tx->requestRestart();
+    p.step();
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+    TEST_ASSERT_FALSE(p.tx->ready());
+    p.connect();
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+
 // On a device each loop gets a time slice of X25519 work. Here each 10 ms step gets
 // one ladder step, far less than a real loop: the link still pairs, and after an RX
 // reboot the TX keeps its keys and RC until the new exchange completes.
@@ -741,6 +757,7 @@ int main() {
     RUN_TEST(test_millis_wrap_does_not_break_establishment_or_liveness);
     RUN_TEST(test_fragments_do_not_count_as_authenticated_data);
     RUN_TEST(test_periodic_frame_loss_does_not_starve_same_fragment);
+    RUN_TEST(test_restart_during_sliced_start);
     RUN_TEST(test_sliced_key_exchange_pairs_and_rekeys);
     RUN_TEST(test_restarted_probe_stops_sending_dropped_exchange);
     RUN_TEST(test_good_downlink_during_pair_wait_ends_probe);
