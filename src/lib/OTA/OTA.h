@@ -223,7 +223,7 @@ void MurmurGetEncKey(uint8_t out[16]);
 void MurmurResetCounter();
 void MurmurSyncNonce();
 void MurmurTrackNonce();
-void MurmurPoll(uint32_t now);
+bool MurmurPoll(uint32_t now);
 #if defined(MURMUR_LINK_DIAGNOSTICS)
 struct MurmurDiagnostics {
     uint32_t accepted, rejected, maxValidationUs, installs, resets;

@@ -11,7 +11,9 @@ public:
     using Invalidate = void (*)();
     MurmurLink(bool tx, const uint8_t key[16], MurmurSession::Random random,
                void *context, Install install, Invalidate invalidate);
-    void poll(uint32_t now);
+    // True if a whole message came in that an exchange can use. It has a valid tag, and we have heard
+    // all of its fragments, so the peer is there and in step with us.
+    bool poll(uint32_t now);
     void ICACHE_RAM_ATTR receive(const uint8_t frame[6]);
     bool ICACHE_RAM_ATTR takeFrame(uint8_t frame[6]);
     void ICACHE_RAM_ATTR authenticated();

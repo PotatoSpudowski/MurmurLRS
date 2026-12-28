@@ -751,7 +751,14 @@ void api_loop(uint32_t t)
 {
     now_ms = t;
     if (saving && (timer_running || t - save_since < cfg.save_ms)) return;
-#if defined(MURMUR_ENCRYPT)
+#if defined(SIM_RX_HANDSHAKE_COUNTS)
+    // A whole handshake message shows as well as a SYNC that the link is there, and without keys the TX
+    // listens at 1:2, also if the SYNC that said so was lost.
+    if (MurmurPoll(t) && state == tentative) {
+        last_sync_ms = t;
+        if (!MurmurSessionReady()) tlm_denom = 2;
+    }
+#elif defined(MURMUR_ENCRYPT)
     MurmurPoll(t);
 #endif
 #if defined(SIM_TX)

@@ -223,10 +223,12 @@ static void MurmurFindCount()
     }
 }
 
-void MurmurPoll(uint32_t now)
+// True if a whole handshake message came in, see MurmurLink::poll().
+bool MurmurPoll(uint32_t now)
 {
-    if (murmur_link) murmur_link->poll(now);
+    const bool heard = murmur_link && murmur_link->poll(now);
     MurmurFindCount();
+    return heard;
 }
 
 bool ICACHE_RAM_ATTR MurmurSessionReady()

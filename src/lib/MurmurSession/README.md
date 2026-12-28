@@ -151,6 +151,11 @@ structural bounds, not measurements of device execution time.
   packets in a Gemini slot. Traffic stops and requests rekey before exhaustion.
 - RX marks a control connection established only after authenticated data, and
   SYNC and session fragments do not refresh its control-link timeout.
+  A new connection that has no such data yet ends 2.5 s after the last SYNC (4 s
+  at 25 Hz). There a whole handshake message that fits the exchange counts like a
+  SYNC, so that an RX does not give up an exchange that makes progress. The RX
+  answers at telemetry 1:2 until it has keys, even if it missed the SYNC that
+  said so.
   Installing a new session clears channel assembly to avoid mixing old channels.
 - Counter acquisition requires three distinct authenticated packets with the
   same distance to the own slot count. Fewer than sixteen failing packets in a

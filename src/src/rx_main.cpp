@@ -2506,7 +2506,7 @@ void loop()
 {
     unsigned long now = millis();
 #if defined(MURMUR_ENCRYPT)
-    MurmurPoll(now);
+    const bool handshakeHeard = MurmurPoll(now);
 #endif
 
     if (DataUlReceiver.HasFinishedData())
@@ -2545,6 +2545,24 @@ void loop()
         LastSyncPacket = now;           // reset this variable to stop rf mode switching and add extra time
         RFmodeLastCycled = now;         // reset this variable to stop rf mode switching and add extra time
     }
+
+#if defined(MURMUR_ENCRYPT)
+    // Without keys, the RX can only tell from a SYNC that it is in step with the TX, and with many hop
+    // channels or at a slow rate the next one is seconds away. A whole message of the handshake shows
+    // it as well, so don't end the connection while the handshake makes progress.
+    if (handshakeHeard && connectionState == tentative)
+    {
+        if ((int32_t)(now - LastSyncPacket) > 0)
+            LastSyncPacket = now;
+        // The TX listens in every other slot until there are keys. It says so in a single SYNC, and if
+        // that one is lost, our answer would go out at the old ratio, a fragment every 64 slots.
+        if (!MurmurSessionReady() && ExpressLRS_currTlmDenom != 2)
+        {
+            ExpressLRS_currTlmDenom = 2;
+            telemBurstValid = false;
+        }
+    }
+#endif
 
     // A SYNC may have come in since the clock was read. The difference is negative then, not a timeout.
     if (connectionState == tentative && ((int32_t)(now - LastSyncPacket) > (int32_t)ExpressLRS_currAirRate_RFperfParams->RxLockTimeoutMs))
