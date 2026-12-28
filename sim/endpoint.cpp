@@ -150,7 +150,8 @@ bool on_sync_channel() { return fhss_index % cfg.fhss_channels == 0; }
 int physical_channel(uint8_t index)
 {
     const int n = cfg.fhss_channels, pos = index % n;
-    const int step = (n - 1) % 7 ? 7 : 5; // no common factor with n - 1
+    // Use a step coprime to the block length, including n=36 and n=71.
+    const int step = (n - 1) % 7 ? 7 : (n - 1) % 5 ? 5 : 1;
     return pos == 0 ? 0 : 1 + ((pos - 1) * step + (index / n) * 13) % (n - 1);
 }
 
