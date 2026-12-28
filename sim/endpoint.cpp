@@ -97,6 +97,7 @@ bool timer_running;
 uint32_t last_valid_ms;           // LastValidPacket
 uint32_t tentative_ms;            // murmurTentativeMillis
 uint32_t last_sync_ms;            // LastSyncPacket
+uint32_t last_fragment_ms;        // murmurFragmentMillis
 uint8_t lq_bits[13];              // LQCalc over the last 100 slots
 uint8_t lq_pos;
 bool lq_current;
@@ -548,7 +549,7 @@ void rx_loop()
         rate_next = false;
         last_sync_ms = rf_last_cycled = now_ms;
     }
-    if (state == tentative && now_ms - last_sync_ms > cfg.rx_lock_ms) {
+    if (state == tentative && now_ms - last_sync_ms > cfg.rx_lock_ms && now_ms - last_fragment_ms > cfg.rx_lock_ms / 2) {
         lost_connection();
         last_sync_ms = now_ms;
         rf_last_cycled = now_ms;
@@ -752,10 +753,15 @@ void api_loop(uint32_t t)
     now_ms = t;
     if (saving && (timer_running || t - save_since < cfg.save_ms)) return;
 #if defined(SIM_RX_HANDSHAKE_COUNTS)
-    // A whole handshake message shows as well as a SYNC that the link is there, and without keys the TX
-    // listens at 1:2, also if the SYNC that said so was lost.
-    if (MurmurPoll(t) && state == tentative) {
-        last_sync_ms = t;
+    // A whole handshake message shows as well as a SYNC that the link is there, fragments that fit together
+    // show it for half the time, and without keys the TX listens at 1:2, also if the SYNC that said so was lost.
+    const auto heard = MurmurPoll(t);
+    if (heard && state == tentative) {
+#if defined(SIM_RX_FRAGMENTS_COUNT)
+        last_fragment_ms = t;
+        if (heard == MurmurLink::Message)
+#endif
+            last_sync_ms = t;
         if (!MurmurSessionReady()) tlm_denom = 2;
     }
 #elif defined(MURMUR_ENCRYPT)

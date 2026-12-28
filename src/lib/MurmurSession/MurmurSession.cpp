@@ -347,6 +347,7 @@ bool MurmurSessionFrames::next(uint8_t out[FrameSize])
 bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
                                   uint8_t out[MurmurSession::MessageSize])
 {
+    fits_ = false;
     if (length != FrameSize) return false;
     const uint8_t id = frame[0] >> 4;
     const uint8_t index = frame[0] & 15;
@@ -404,6 +405,7 @@ bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
         }
     }
     slot.fresh |= bit;
+    fits_ = slot.have & (slot.have - 1);
     // Fragment 0 carries the type, which sets the fragment count.
     const uint16_t all = (1u << fragments(slot.data[1])) - 1;
     if ((slot.fresh & all) != all || (slot.have & all) != all) return false;

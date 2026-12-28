@@ -861,6 +861,7 @@ static volatile bool murmurSavedAhead; // the saved rate was only announced, the
 static bool murmurSavedTooLate; // the TX did not turn up on such a rate in time, so don't save ahead again
 static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResyncCounter()
 static volatile uint32_t murmurTentativeMillis; // when a SYNC started this connection
+static uint32_t murmurFragmentMillis; // when fragments that fit together came in last
 static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, other rate the TX may be on
 static bool murmurAltIsOld; // the other rate is the one we came from, not one a SYNC moved us to
 static uint8_t murmurSeenRate; // rate the locked-rate fallback last saw
@@ -2506,7 +2507,7 @@ void loop()
 {
     unsigned long now = millis();
 #if defined(MURMUR_ENCRYPT)
-    const bool handshakeHeard = MurmurPoll(now);
+    const MurmurLink::Heard handshakeHeard = MurmurPoll(now);
 #endif
 
     if (DataUlReceiver.HasFinishedData())
@@ -2549,10 +2550,12 @@ void loop()
 #if defined(MURMUR_ENCRYPT)
     // Without keys, the RX can only tell from a SYNC that it is in step with the TX, and with many hop
     // channels or at a slow rate the next one is seconds away. A whole message of the handshake shows
-    // it as well, so don't end the connection while the handshake makes progress.
-    if (handshakeHeard && connectionState == tentative)
+    // it as well, so don't end the connection while the handshake makes progress. On a very weak link a
+    // whole message takes longer than the timeout, but some of its fragments come in all the time.
+    if (handshakeHeard != MurmurLink::Nothing && connectionState == tentative)
     {
-        if ((int32_t)(now - LastSyncPacket) > 0)
+        murmurFragmentMillis = now;
+        if (handshakeHeard == MurmurLink::Message && (int32_t)(now - LastSyncPacket) > 0)
             LastSyncPacket = now;
         // The TX listens in every other slot until there are keys. It says so in a single SYNC, and if
         // that one is lost, our answer would go out at the old ratio, a fragment every 64 slots.
@@ -2565,7 +2568,13 @@ void loop()
 #endif
 
     // A SYNC may have come in since the clock was read. The difference is negative then, not a timeout.
-    if (connectionState == tentative && ((int32_t)(now - LastSyncPacket) > (int32_t)ExpressLRS_currAirRate_RFperfParams->RxLockTimeoutMs))
+    if (connectionState == tentative && ((int32_t)(now - LastSyncPacket) > (int32_t)ExpressLRS_currAirRate_RFperfParams->RxLockTimeoutMs)
+#if defined(MURMUR_ENCRYPT)
+        // Fragments get half the time. That is plenty while they come in, and when the TX is gone, the RX
+        // hardly ever starts to look for it later than without them.
+        && now - murmurFragmentMillis > ExpressLRS_currAirRate_RFperfParams->RxLockTimeoutMs / 2
+#endif
+        )
     {
         DBGLN("Bad sync, aborting");
         LostConnection(true);

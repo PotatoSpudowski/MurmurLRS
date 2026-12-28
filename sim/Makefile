@@ -38,7 +38,7 @@ ENDPOINTS := $(BUILD)/ep_tx_stock.so $(BUILD)/ep_rx_stock.so $(BUILD)/ep_tx_murm
 
 # The receiver's: whether a save costs it the link, whether it stays on a rate while tentative, whether it
 # needs data from after the SYNC to be connected, its shortest stay on a rate, how long it remembers the
-# old one, its shortest stay where it hears packets, and whether the handshake keeps it on a connection.
+# old one, its shortest stay where it hears packets, and whether the handshake or its fragments keep it on a connection.
 RX_MODEL  += $(shell grep -q murmurSaveTentative $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_KEEPS_LINK)
 RX_MODEL  += $(shell sed -n '/^static void cycleRfMode/,/^}/p' $(SRC)/src/rx_main.cpp 2>/dev/null | grep -q 'connectionState == tentative' && echo -DSIM_RX_TENTATIVE_STAYS)
 RX_MODEL  += $(shell grep -q 'LastValidPacket - murmurTentativeMillis' $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_NEEDS_NEW_DATA)
@@ -46,6 +46,7 @@ RX_MODEL  += $(shell sed -n 's/.*murmurMinRateWait = \([0-9]*\);.*/-DSIM_RX_MIN_
 RX_MODEL  += $(shell sed -n 's/.*murmurOldRateMemory = \([0-9]*\);.*/-DSIM_RX_OLD_RATE_MEMORY=\1/p' $(SRC)/src/rx_main.cpp 2>/dev/null)
 RX_MODEL  += $(shell sed -n 's/.*murmurHeardWait = \([0-9]*\);.*/-DSIM_RX_HEARD_WAIT=\1/p' $(SRC)/src/rx_main.cpp 2>/dev/null)
 RX_MODEL  += $(shell grep -q 'handshakeHeard = MurmurPoll' $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_HANDSHAKE_COUNTS)
+RX_MODEL  += $(shell grep -q 'handshakeHeard == MurmurLink::Message' $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_FRAGMENTS_COUNT)
 
 all: $(BUILD)/linksim $(ENDPOINTS) $(BUILD)/reconnect
 

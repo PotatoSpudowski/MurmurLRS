@@ -17,6 +17,7 @@ All notable changes to MurmurLRS are documented here.
 - Fix control that could stay away for up to 9 s at the edge of range, about once in 1 to 8 hours of flight there, depending on the packet rate. A damaged packet could match a later packet count by chance, and the receiver then refused the good ones as too old.
 - Fix control that could stay away for minutes in a deep fade, when only about one packet in ten arrives intact. After 16 damaged packets in a row, the receiver waited for three good ones in a row. Now it takes the next good one, and so does the transmitter with telemetry.
 - Fix reconnects that could take over a minute in a deep fade. With new keys the receiver needs three good packets, and every damaged one in between made it start over.
+- Fix receiver restarts that took too long on a very weak link and at slow packet rates. Parts of a handshake now keep the receiver on its new connection too, not only whole messages. With half of the packets lost, control comes back 1.5 s earlier on average at 50 Hz, and in a deep fade 1.7 s earlier at 200 Hz.
 
 ## v0.11.0 (2026-12-23)
 

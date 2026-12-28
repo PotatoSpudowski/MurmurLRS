@@ -11,9 +11,10 @@ public:
     using Invalidate = void (*)();
     MurmurLink(bool tx, const uint8_t key[16], MurmurSession::Random random,
                void *context, Install install, Invalidate invalidate);
-    // True if a whole message came in that an exchange can use. It has a valid tag, and we have heard
-    // all of its fragments, so the peer is there and in step with us.
-    bool poll(uint32_t now);
+    // What poll() took in, if it shows that the peer is there and in step with us. Message: a whole one that
+    // an exchange can use, so it has a valid tag. Fragment: one that fits others of the same message.
+    enum Heard : uint8_t { Nothing, Fragment, Message };
+    Heard poll(uint32_t now);
     void ICACHE_RAM_ATTR receive(const uint8_t frame[6]);
     bool ICACHE_RAM_ATTR takeFrame(uint8_t frame[6]);
     void ICACHE_RAM_ATTR authenticated();
