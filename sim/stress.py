@@ -468,7 +468,7 @@ def check_soak(cases, res, builds):
 
 
 def compare(groups, fails, builds, baseline):
-    """What decides the exit status: tests that end without control more often than in the
+    """What decides the exit status: more wrong RC frames outside noise tests, more runs ending without control than in the
     baseline (default: stock), and soak rules that fail while the baseline passes them in the
     same episode, or fail by more than it does."""
     ref = baseline or "stock"
@@ -478,11 +478,13 @@ def compare(groups, fails, builds, baseline):
         if n == ref:
             continue
         for (fam, grp), g in groups.items():
+            if fam != "noise" and g[n]["chan"] > g[ref]["chan"]:
+                worse.append(f"- {n}, {fam}, {grp}: {g[n]['chan']} wrong RC frames ({ref}: {g[ref]['chan']})")
             if g[n]["never"] > g[ref]["never"]:
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['never']} runs never reconnected ({ref}: {g[ref]['never']})")
         for c, why in fails[n]:
             before = known.get(c["episode"], {})
-            new = [text for rule, (size, text) in why.items() if rule not in before or size > before[rule][0] + 1]
+            new = [text for rule, (size, text) in why.items() if rule not in before or size > before[rule][0] + (0 if rule == "values" else 1)]
             if new:
                 worse.append(f"- {n}, soak, {c['group']}: {'; '.join(new)}")
     return worse

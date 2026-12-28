@@ -100,6 +100,10 @@ def compare(name, rows, control=True, recovery=False, slack=0.3):
 
 def keep(results):
     for r in results if isinstance(results, list) else [results]:
+        before, after = r["before"], r["after"]
+        if after["channel_errors"] > before["channel_errors"]:
+            label = " ".join(str(after[k]) for k in ("preset", "tx_family", "rx_family", "setup", "scenario", "seed"))
+            WORSE.append(f"{label}: {after['channel_errors']} RC frames with wrong values (baseline {before['channel_errors']})")
         for fw, row in r.items():
             RAW.append(dict(row, firmware=fw))
     return results
@@ -331,9 +335,6 @@ def main():
     (OUT / "benchmark.json").write_text(json.dumps(RAW, indent=1))
     print("\n".join(md[:12] + mm[:40] + pp[:40]))
     print(note)
-    wrong = {fw: sum(r["channel_errors"] for r in RAW if r["firmware"] == fw) for fw in ("before", "after")}
-    if wrong["after"] > wrong["before"]:
-        WORSE.append(f"{wrong['after']} RC frames with wrong values (baseline {wrong['before']})")
     print("\nWorse than the baseline:\n- " + "\n- ".join(WORSE) if WORSE else "\nNothing worse than the baseline.")
     return 1 if WORSE else 0
 
