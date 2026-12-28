@@ -616,7 +616,14 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
   uint8_t NonceFHSSresult = OtaNonce % ExpressLRS_currAirRate_Modparams->FHSShopInterval;
 
   // Sync spam only happens on slot 1 and 2 and can't be disabled
-  if ((syncSpamCounter || (syncSpamCounterAfterRateChange && FHSSonSyncChannel())) && (NonceFHSSresult == 1 || NonceFHSSresult == 2))
+#if defined(MURMUR_ENCRYPT)
+  // At 1:2 slot 2 is telemetry, so use slot 3 instead. The RX goes by 1:2 after every handshake, until it
+  // hears the next SYNC, so in slot 2 it would miss half of the SYNCs that tell it the ratio or a new rate.
+  constexpr uint8_t secondSpamSlot = 3;
+#else
+  constexpr uint8_t secondSpamSlot = 2;
+#endif
+  if ((syncSpamCounter || (syncSpamCounterAfterRateChange && FHSSonSyncChannel())) && (NonceFHSSresult == 1 || NonceFHSSresult == secondSpamSlot))
   {
     otaPkt.std.type = PACKET_TYPE_SYNC;
     GenerateSyncPacketData(OtaIsFullRes ? &otaPkt.full.sync.sync : &otaPkt.std.sync);
@@ -1064,8 +1071,7 @@ static uint8_t SyncSpamAmountBeforeChange()
     const bool secondBand = FHSSusableChannelsDual && RadioBandMod::isB2G4(next->radio_type);
     const uint32_t channels = secondBand ? FHSSusableChannelsDual : FHSSusableChannels;
     const uint32_t hopCycle = channels * next->FHSShopInterval * next->interval;
-    // Sync spam goes out in slots 1 and 2 of a hop, but at 1:2 slot 2 is telemetry
-    const uint32_t syncInterval = (ExpressLRS_currTlmDenom == 2 ? current->FHSShopInterval : 2) * current->interval;
+    const uint32_t syncInterval = 2 * current->interval; // slots 1 and 3 of a hop, or 1 if it has only two
     const uint32_t afterFirst = std::min<uint32_t>(120000, hopCycle) / syncInterval;
     return constrain(1 + afterFirst, syncSpamAmount, std::max<uint32_t>(10, 1 + 90000 / syncInterval));
   }
