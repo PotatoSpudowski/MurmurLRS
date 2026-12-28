@@ -22,7 +22,9 @@ Not modelled: CPU time (so the ESP8285 interrupt budget is not tested), PFD timi
 
 ## Build and run
 
-Needs `g++`, `make` and `python3`; no PlatformIO.
+The full simulator targets Linux with GNU make, g++, the GNU linker and Python 3. It uses `/proc/self/exe` and `-Bsymbolic`. The standalone `make reconnects` comparison builds only the handshake binaries and also works with Apple Clang. PlatformIO is not required.
+
+Set `BASE_REF` to a locally available Git revision, for example `make bench BASE_REF=origin/master` in a checkout without a local `master`. Run `make baseline` again before using the full simulator after `make reconnects`, which replaces the baseline directory.
 
 ```
 cd sim
@@ -37,7 +39,9 @@ make bench          # baseline + everything below, about 5 minutes on 4 cores
 
 `make bench` writes `results/benchmark.md` (the presets in detail) and `results/modes.md` (every packet rate of every radio family with every antenna setup) and `results/pairs.md` (a different radio family at each end, on every rate both support), each comparing stock ExpressLRS, MurmurLRS before (`BASE_REF`) and after (the working tree).
 
-The encryption key comes from `MURMUR_BINDING_PHRASE`, default the public CI fixture `ci-only-not-a-secret`. Changes under `src/` are picked up by the next `make`, so the same scenarios can check a fix.
+The endpoint libraries use `MURMUR_BINDING_PHRASE` if set. Unset it to use the public CI fixture `ci-only-not-a-secret`. Keep real credentials out of simulator builds. The standalone reconnect harness uses its own fixed test key.
+
+Both endpoint builds share the working tree’s simulator, scheduling model and generated rate tables. The Makefile extracts a few RX settings from each revision, but edits to the firmware main loops are not automatically simulated. Check model parity before drawing conclusions about changes there.
 
 ## Presets
 

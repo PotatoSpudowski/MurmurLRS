@@ -36,7 +36,11 @@ RX_MODEL  += $(shell sed -n 's/.*murmurHeardWait = \([0-9]*\);.*/-DSIM_RX_HEARD_
 
 all: $(BUILD)/linksim $(ENDPOINTS) $(BUILD)/reconnect
 
-$(GEN)/murmur_key_generated.h:
+# Recheck the environment on each invocation. write_key_header preserves the
+# timestamp when the generated contents are unchanged.
+.PHONY: FORCE
+FORCE:
+$(GEN)/murmur_key_generated.h: FORCE $(SRC)/python/murmur_key.py
 	@mkdir -p $(GEN)
 	python3 -I -c "import os,sys; sys.path.insert(0,'$(SRC)/python'); \
 from murmur_key import write_key_header; \
@@ -81,16 +85,18 @@ $(BUILD)/reconnect: reconnect.cpp $(MURMUR_CXX) $(HDRS)
 
 # Endpoints built from another revision (default master) for before/after runs.
 BASE_REF ?= master
+BASE_TARGETS := $(BUILD)/baseline/ep_tx_murmur.so $(BUILD)/baseline/ep_rx_murmur.so $(BUILD)/baseline/reconnect
 baseline:
 	rm -rf $(BUILD)/baseline-src $(BUILD)/baseline && mkdir -p $(BUILD)/baseline-src
-	git -C .. archive $(BASE_REF) src | tar -x -C $(BUILD)/baseline-src
-	$(MAKE) SRC=$(BUILD)/baseline-src/src BUILD=$(BUILD)/baseline \
-		$(BUILD)/baseline/ep_tx_murmur.so $(BUILD)/baseline/ep_rx_murmur.so $(BUILD)/baseline/reconnect
+	git -C .. archive "$(BASE_REF)" src | tar -x -C $(BUILD)/baseline-src
+	$(MAKE) SRC=$(BUILD)/baseline-src/src BUILD=$(BUILD)/baseline $(BASE_TARGETS)
 
 bench: all baseline
 	python3 -I run_benchmarks.py
 
-reconnects: all baseline
+# The handshake comparison does not load shared libraries.
+reconnects: $(BUILD)/reconnect
+	$(MAKE) baseline BASE_TARGETS=$(BUILD)/baseline/reconnect
 	python3 -I reconnect.py
 
 clean:
