@@ -92,7 +92,11 @@ Common options: `--firmware murmur|stock|both`, `--tlm N` (telemetry ratio enum,
 
 `--ppm-tx`, `--ppm-rx` set crystal error and `--ms-offset` starts `millis()` near its wrap. The JSON output lists each fault as it happened and every control gap over 500 ms.
 
-`python3 -I stress.py --builds name=dir,...` runs seven families (flapping, reboots at every handshake step, stalls, rate changes, clock, noise, and a random soak with pass/fail rules) on each build and stock, and writes `results/stress.md`: reconnect time after each fault (typical, 95th percentile, worst), runs that never reconnect, unexplained gaps, bad RC frames and failsafes, with a command to reproduce every failure. About a minute on 4 cores. With `--baseline name` it exits with status 1 when another build ends without control more often than that build, or fails a soak rule where it passes; without it, stock is the reference. `make bench` exits with status 1 when any of its runs is noticeably longer without control than the baseline, more often never comes back, or delivers more RC frames with wrong values.
+`python3 -I stress.py --builds name=dir,...` runs seven families (flapping, reboots at every handshake step, stalls, rate changes, clock, noise, and a random soak with pass/fail rules) on each build and stock, and writes `results/stress.md`: reconnect time after each fault (typical, 95th percentile, worst), runs that never reconnect, unexplained gaps, bad RC frames and failsafes, with a command to reproduce every failure. About a minute on 4 cores. With `--baseline name` it exits with status 1 for more runs ending without control, more unexpected bad frames in a test group, or a new or worse soak failure. The default reference is stock.
+
+The JSON field `channel_errors` counts all wrong RC frames. The stress report lists the subset decoded directly from injected uplink junk (`junk_channel_errors`) separately. Only this subset is excluded from the integrity check. Downlink noise and scheduled noise that never replaces a packet give no exemption. Errors on later frames still count.
+
+`make bench` exits with status 1 when any of its runs is noticeably longer without control than the baseline, more often never comes back, or delivers more RC frames with wrong values.
 
 ## Random reconnects
 

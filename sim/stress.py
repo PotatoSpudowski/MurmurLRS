@@ -313,7 +313,7 @@ def soak(n, seed0):
         for k in range(LINK_SEEDS):
             c = case("soak", f"episode {i}", preset, faults, *extra, "--fault-seed", seed0 + i,
                      seed=seed0 + i + 1000 * k, setup=setup)
-            c["episode"], c["noise"] = i, any(f.startswith("junk") for f in faults)
+            c["episode"] = i
             out.append(c)
     return out
 
@@ -336,11 +336,16 @@ def run_all(cases, builds, workers):
     return res
 
 
+def unexpected_errors(run):
+    # Older simulator output has no attribution. Keep all errors in that case.
+    return run["channel_errors"] - run.get("junk_channel_errors", 0)
+
+
 def summarize(cases, res, builds):
     names = ["stock", *builds]
     groups = {}
     for c, r in zip(cases, res):
-        g = groups.setdefault((c["family"], c["group"]), {n: {"delays": [], "never": 0, "unexpl": 0, "chan": 0,
+        g = groups.setdefault((c["family"], c["group"]), {n: {"delays": [], "never": 0, "unexpl": 0, "chan": 0, "junk": 0,
                                                               "fs": 0, "runs": 0, "worst": (None, -1)} for n in names})
         for n in names:
             run = r[n]
@@ -350,7 +355,8 @@ def summarize(cases, res, builds):
             s["runs"] += 1
             s["never"] += (not run["end_connected"]) or any(x == math.inf for x in d)
             s["unexpl"] += unexplained(run)
-            s["chan"] += run["channel_errors"]
+            s["chan"] += unexpected_errors(run)
+            s["junk"] += run.get("junk_channel_errors", 0)
             s["fs"] += run["rx_failsafes"]
             w = max(d) if d else 0
             if w > s["worst"][1]:
@@ -372,8 +378,8 @@ def write_report(groups, builds, extra_lines, path):
     for fam in families:
         lines += [f"## {fam}", "",
                   "| Test | Firmware | Faults | Reconnect typical | 95th pct | Worst | Never | Unexplained | "
-                  "Bad frames | Failsafes |",
-                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+                  "Bad frames | Bad frames from junk | Failsafes |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for (f, grp), g in groups.items():
             if f != fam:
                 continue
@@ -382,7 +388,7 @@ def write_report(groups, builds, extra_lines, path):
                 d = s["delays"]
                 lines.append(f"| {grp} | {n} | {len(d)} | {fmt(statistics.median(d) if d else None)} | "
                              f"{fmt(pct(d, 0.95))} | {fmt(max(d) if d else None)} | {s['never']} | {s['unexpl']} | "
-                             f"{s['chan']} | {s['fs']} |")
+                             f"{s['chan']} | {s['junk']} | {s['fs']} |")
         lines.append("")
         # Worst cases slower than stock, with the command to reproduce them.
         notes = []
@@ -403,7 +409,7 @@ def write_report(groups, builds, extra_lines, path):
 
 def check_soak(cases, res, builds):
     """Rules, per MurmurLRS build and episode (each episode runs LINK_SEEDS radio seeds with
-    the same faults; a rule fails when it fails in most of them):
+    the same faults; a single unexpected wrong frame fails rule 2):
     1. connected with keys and RC flowing at the end, whenever stock is;
     2. no RC frame with wrong channel values, except from injected noise that passed the
        checks by chance (counted separately: stock's CRC and the 14/16-bit tags both let
@@ -417,8 +423,7 @@ def check_soak(cases, res, builds):
     chance = {n: 0 for n in ["stock", *builds]}
     for ep, runs in sorted(episodes.items()):
         for n in ["stock", *builds]:
-            if runs[0][0]["noise"]:
-                chance[n] += sum(1 for _, r in runs if r[n]["channel_errors"])
+            chance[n] += sum(r[n].get("junk_channel_errors", 0) for _, r in runs)
         for n in builds:
             votes = {"end": 0, "unexpl": 0}
             why = {}  # failed rule: (how bad, text)
@@ -426,8 +431,9 @@ def check_soak(cases, res, builds):
                 st, run = r["stock"], r[n]
                 votes["end"] += st["end_connected"] and not run["end_connected"]
                 votes["unexpl"] += unexplained(run) > unexplained(st)
-                if run["channel_errors"] and not c["noise"]:
-                    count = run["channel_errors"] + why.get("values", (0,))[0]
+                errors = unexpected_errors(run)
+                if errors:
+                    count = errors + why.get("values", (0,))[0]
                     why["values"] = (count, f"{count} RC frames with wrong values")
             half = len(runs) // 2 + 1
             if votes["end"] >= half:
@@ -456,7 +462,7 @@ def check_soak(cases, res, builds):
              "no RC frame with wrong values unless injected noise passed by chance; no control gap that no "
              f"fault explains and stock doesn't have; no reconnect more than {SLOW:.0f} s slower than stock's "
              "after the same fault (median over the seeds).", "",
-             "Runs where random noise passed the receiver's checks by chance and changed RC values: " +
+             "Wrong RC frames decoded from injected uplink junk: " +
              ", ".join(f"{n} {chance[n]}" for n in chance) + ".", ""]
     for n in builds:
         lines.append(f"- **{n}**: {len(episodes) - len(fails[n])} of {len(episodes)} episodes pass.")
@@ -468,7 +474,7 @@ def check_soak(cases, res, builds):
 
 
 def compare(groups, fails, builds, baseline):
-    """What decides the exit status: more wrong RC frames outside noise tests, more runs ending without control than in the
+    """What decides the exit status: more unexpected wrong RC frames, more runs ending without control than in the
     baseline (default: stock), and soak rules that fail while the baseline passes them in the
     same episode, or fail by more than it does."""
     ref = baseline or "stock"
@@ -478,7 +484,7 @@ def compare(groups, fails, builds, baseline):
         if n == ref:
             continue
         for (fam, grp), g in groups.items():
-            if fam != "noise" and g[n]["chan"] > g[ref]["chan"]:
+            if g[n]["chan"] > g[ref]["chan"]:
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['chan']} wrong RC frames ({ref}: {g[ref]['chan']})")
             if g[n]["never"] > g[ref]["never"]:
                 worse.append(f"- {n}, {fam}, {grp}: {g[n]['never']} runs never reconnected ({ref}: {g[ref]['never']})")

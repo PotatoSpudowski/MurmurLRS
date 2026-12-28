@@ -185,7 +185,7 @@ double fspl(double km, double mhz) { return 20 * log10(std::max(km, 0.001)) + 20
 struct Result {
     std::string firmware;
     uint32_t rc_frames = 0, expected = 0, gaps_over_500 = 0, failsafes = 0, key_drops = 0, sessions = 0;
-    uint32_t channel_errors = 0;
+    uint32_t channel_errors = 0, junk_channel_errors = 0;
     double longest_gap_ms = 0, no_control_s = 0, recovery_s = -1, loss_km = -1, first_rc_s = -1;
     double up_ok = 0, down_ok = 0, tlm_accepted = 0;
     std::vector<std::pair<double, double>> gaps; // control gaps over 500 ms: last frame, next frame (-1: none)
@@ -417,6 +417,9 @@ public:
                 const double fade = geometry ? branch[(uplink ? 0 : 2) + k] + o_.fast_db * norm(rng_) : 0;
                 return uni(rng_) < 1 / (1 + exp(-(m + fade)));
             };
+            // RC frames are delivered synchronously by receive(). Only this slot's
+            // uplink can account for a wrong frame decoded from injected junk.
+            bool junk_uplink = false;
             auto exchange = [&](bool uplink, const uint8_t *a, const uint8_t *b, int len, const Endpoint &to,
                                 const Endpoint &from, uint32_t &sent, uint32_t &got) {
                 const int branches = uplink ? su_.rx_branches : su_.tx_branches;
@@ -458,6 +461,7 @@ public:
 #endif
                 if (pkt[0] && pkt[1] && !getenv("SIM_FIXED_ORDER") && uni(rng_) < 0.5) std::swap(pkt[0], pkt[1]); // which IRQ fires first
                 if (!pkt[0]) std::swap(pkt[0], pkt[1]);
+                junk_uplink = uplink && pkt[0] == junk_ && !pkt[1];
                 if (pkt[0]) to.api->receive(pkt[0], pkt[1], uplink ? ms_rx : ms_tx);
             };
             const bool rx_listens = !fx.cpu_stall[1], tx_listens = !fx.cpu_stall[0];
@@ -505,6 +509,7 @@ public:
                 for (int i = 0; i < 12; ++i)
                     if (std::abs((int)rs.channels[i] - (int)ch[i]) > (i < 4 || size == 13 ? 3 : 24)) {
                         ++res.channel_errors;
+                        if (junk_uplink) ++res.junk_channel_errors;
                         if (getenv("SIM_TRACE_BAD"))
                             printf("t=%.3f bad CH%d got %u sent %u (rate %u)\n", t, i + 1, rs.channels[i], ch[i], ts.rate_enum);
                         break;
@@ -872,11 +877,11 @@ int main(int argc, char **argv)
                    "\"rc_frames\":%u,\"expected_uplink\":%u,\"longest_gap_ms\":%.0f,\"gaps_over_500ms\":%u,"
                    "\"no_control_s\":%.2f,\"rx_failsafes\":%u,\"tx_key_drops\":%u,\"sessions\":%u,"
                    "\"recovery_s\":%.2f,\"loss_km\":%.2f,\"first_rc_s\":%.2f,\"uplink_ok_pct\":%.1f,"
-                   "\"downlink_ok_pct\":%.1f,\"tlm_accepted_pct\":%.1f,\"channel_errors\":%u,"
+                   "\"downlink_ok_pct\":%.1f,\"tlm_accepted_pct\":%.1f,\"channel_errors\":%u,\"junk_channel_errors\":%u,"
                    "\"uplink_limit_km\":%.2f,\"downlink_limit_km\":%.2f,\"end_connected\":%s,\"gaps\":[%s],\"events\":[%s]}\n",
                    preset->name, preset->tx_family, preset->rx_family, setup->name, o.scenario.c_str(), r.firmware.c_str(), o.tlm, o.seed, r.rc_frames, r.expected,
                    r.longest_gap_ms, r.gaps_over_500, r.no_control_s, r.failsafes, r.key_drops, r.sessions,
-                   r.recovery_s, r.loss_km, r.first_rc_s, r.up_ok, r.down_ok, r.tlm_accepted, r.channel_errors,
+                   r.recovery_s, r.loss_km, r.first_rc_s, r.up_ok, r.down_ok, r.tlm_accepted, r.channel_errors, r.junk_channel_errors,
                    sim.uplink_limit_km(), sim.downlink_limit_km(), r.end_connected ? "true" : "false", gap_list(r).c_str(), event_list(r).c_str());
         } else {
             printf("%s | %s | %s | %s\n", preset->description, setup->description, o.scenario.c_str(),
