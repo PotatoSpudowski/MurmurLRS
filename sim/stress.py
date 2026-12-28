@@ -22,7 +22,7 @@ Families (--families, default all):
   python3 -I stress.py --builds tree=build,master=build/baseline --baseline master
 
 Exit status 1 when a build other than the baseline ends without control more often than the
-baseline (default: stock), has more control gaps in the hours at the edge of range, or fails a
+baseline (default: stock), has more control gaps in the hours with damaged packets, or fails a
 soak rule in an episode where the baseline passes.
 """
 import argparse
@@ -291,6 +291,8 @@ def damage():
         for seed in range(1, 5):
             out.append(case("damage", f"{name}, an hour at the edge of range", preset, [f"{edge},len=3600"], *extra,
                             seed=seed))
+        out.append(case("damage", f"{name}, an hour in a deep fade", preset,
+                        ["damage,dir=both,at=5,len=3600,p=0.41,lost=0.41"], *extra))
         for end in ("rx", "tx"):
             for seed in range(1, 11):
                 out.append(case("damage", f"{name}, {end.upper()} reboot at the edge of range", preset,
@@ -507,7 +509,7 @@ def check_soak(cases, res, builds):
 
 def compare(groups, fails, builds, baseline):
     """What decides the exit status: more unexpected wrong RC frames, more runs ending without control than in the
-    baseline (default: stock), more unexplained control gaps at the edge of range, and soak rules that fail while
+    baseline (default: stock), more unexplained control gaps with damaged packets, and soak rules that fail while
     the baseline passes them in the same episode, or fail by more than it does."""
     ref = baseline or "stock"
     known = {c["episode"]: why for c, why in fails.get(ref, [])}
