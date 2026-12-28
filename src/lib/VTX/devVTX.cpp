@@ -135,6 +135,15 @@ static int event()
 
     if (connectionState == disconnected && VtxSendState != VTXSS_DEBOUNCING && VtxSendState != VTXSS_UNKNOWN)
     {
+#if defined(MURMUR_ENCRYPT)
+        // Nothing is sent yet when the TX finds the RX on the old packet rate and takes it to a new one at once,
+        // see CheckWaitingRate(). Send it on the next connect then
+        if (VtxSendState == VTXSS_SENDING1)
+        {
+            VtxSendState = VTXSS_UNKNOWN;
+            return DURATION_NEVER;
+        }
+#endif
         VtxSendState = VTXSS_DEBOUNCING;
         return VTX_DISCONNECT_DEBOUNCE_MS;
     }

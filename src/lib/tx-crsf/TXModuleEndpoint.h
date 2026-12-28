@@ -33,9 +33,13 @@ public:
     void updateParameters() override;
 
     uint8_t modelId = 0; // The model ID as received from the Transmitter
+    volatile uint8_t waitingRate = UINT8_MAX; // Packet rate picked while RxMayMissRateChange(), UINT8_MAX if none
 
     // Config change helpers
+    uint8_t GetPacketRateIdx() const;
     void SetPacketRateIdx(uint8_t idx, bool forceChange);
+    void SavePacketRate(uint8_t idx);
+    void SetWaitingRate(uint8_t idx);
     void SetSwitchMode(uint8_t idx);
     void SetAntennaMode(uint8_t idx);
     void SetTlmRatio(uint8_t idx);

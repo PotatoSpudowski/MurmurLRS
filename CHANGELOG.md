@@ -9,6 +9,7 @@ All notable changes to MurmurLRS are documented here.
 - Fix packet rate changes that a receiver on a weak link missed. The transmitter announces a change with more SYNC packets (10 instead of 3 at 200 Hz), then sends SYNC on the new rate until the receiver answers.
 - Fix control that stayed away for seconds after a packet rate change or a receiver restart. The receiver keeps its new connection while it saves the rate, saves it before the change on a good link, and waits longer on a rate where it hears packets.
 - Fix telemetry that never came back after a signal loss of more than 10 to 20 s, depending on the packet rate, and control that came back late when a rate change failed. Both ends now search for the other end's packet count in the background.
+- Fix control that could stay away for good when the pilot changed the packet rate in the first seconds after the transmitter had restarted. The receiver can't hear the change then and stays on the old rate. The transmitter now looks for it on both rates in turns, and saves the new one when the receiver has answered.
 - Fix control that sometimes came back about 2 s later than it could after a transmitter restart. The receiver had heard the transmitter early, but still used the slot timing and the timeout of the old connection.
 - Fix control that stayed away for up to 6 s after a signal loss of about 1 to 2.5 s at fast packet rates.
 - Fix switch positions that could show up in the neighbouring channel after a signal loss in Wide switch mode.

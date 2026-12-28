@@ -89,7 +89,7 @@ static void displayIdleScreen(bool init)
     {
         changed |= last_message != disp_message ? CHANGED_ALL : 0;
         changed |= last_temperature != temperature ? CHANGED_TEMP : 0;
-        changed |= last_rate != config.GetRate() ? CHANGED_RATE : 0;
+        changed |= last_rate != crsfTransmitter.GetPacketRateIdx() ? CHANGED_RATE : 0;
         changed |= last_power != config.GetPower() ? CHANGED_POWER : 0;
         changed |= last_dynamic != config.GetDynamicPower() ? CHANGED_POWER : 0;
         changed |= last_run_power != (uint8_t)(POWERMGNT::currPower()) ? CHANGED_POWER : 0;
@@ -102,7 +102,7 @@ static void displayIdleScreen(bool init)
     {
         last_message = disp_message;
         last_temperature = temperature;
-        last_rate = config.GetRate();
+        last_rate = crsfTransmitter.GetPacketRateIdx();
         last_power = config.GetPower();
         last_tlm = tlmIdx;
         last_motion = config.GetMotionMode();
@@ -131,7 +131,7 @@ static void setupValueIndex(bool init)
     case STATE_PACKET:
         values_min = 0;
         values_max = display->getValueCount((menu_item_t)state_machine.getParentState())-1;
-        values_index = config.GetRate();
+        values_index = crsfTransmitter.GetPacketRateIdx();
         break;
     case STATE_SWITCH:
         values_min = 0;
