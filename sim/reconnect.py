@@ -16,6 +16,7 @@ the handshake longer on purpose is slower in many seeds; then read the table ins
   python3 -I reconnect.py --base none              # the working tree alone
 """
 import argparse
+import math
 import os
 import statistics
 import subprocess
@@ -35,9 +36,16 @@ def run(binary, first, count, profile):
     for line in out.splitlines():
         if line.startswith("S "):
             _, seed, t, faults = line.split()
-            times[int(seed)] = (float(t), faults)
+            seed, t = int(seed), float(t)
+            if not first <= seed < first + count or seed in times:
+                raise ValueError(f"{binary}: unexpected or duplicate seed {seed}")
+            if not math.isfinite(t) or (t < 0 and t != -1):
+                raise ValueError(f"{binary}: invalid recovery time {t} for seed {seed}")
+            times[seed] = (t, faults)
         elif line.startswith("DUPLICATE KEY seed "):
             dups.add(int(line.split()[-1]))
+    if len(times) != count:
+        raise ValueError(f"{binary}: expected {count} results from seed {first}, got {len(times)}")
     return times, dups
 
 
@@ -73,6 +81,10 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     a = ap.parse_args()
 
+    if a.runs < 1 or a.jobs < 1 or a.first < 0 or a.first + a.runs >= 2**64:
+        ap.error("require positive runs and jobs and a valid unsigned 64-bit seed range")
+    if not math.isfinite(a.margin) or a.margin < 0 or a.allow_slower < 0:
+        ap.error("margin and allow-slower must be finite and nonnegative")
     head, hdups = runs(a.head, a.runs, a.first, a.profile, a.jobs)
     lines = [f"# Random reconnects, {a.profile} profile",
              "",

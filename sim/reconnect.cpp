@@ -43,7 +43,10 @@ template <int W> static void install(const uint8_t *u, const uint8_t *d)
     memcpy(s.down.data(), d, 16);
     s.keyed = true;
     s.acquire = 0;
-    if (!s.seen.insert(s.up).second) s.dup = true;
+    // A key must be fresh in either direction, including across reboots.
+    const bool freshUp = s.seen.insert(s.up).second;
+    const bool freshDown = s.seen.insert(s.down).second;
+    if (!freshUp || !freshDown) s.dup = true;
     if (trace_) printf("%9.3f %s installs %02x%02x\n", now_s, W ? "RX" : "TX", u[0], u[1]);
 }
 
