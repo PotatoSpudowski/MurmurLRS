@@ -377,10 +377,12 @@ public:
             const double m_dn = rx_dbm_ + 2 * o_.gain - path_a - up_->sensitivity_dbm;
             const double m_up_b = m_up - (path_b - path_a), m_dn_b = m_dn - (path_b - path_a);
 
-            // Sticks: slow sweeps on CH1-4, arm high on CH5, the rest centred.
+            // Sticks: slow sweeps on CH1-4, arm high on CH5. Keep CH6-12 distinct and static so a
+            // misplaced switch is visible even when auxiliary updates are interleaved.
             for (int i = 0; i < 16; ++i) ch[i] = 992;
             for (int i = 0; i < 4; ++i) ch[i] = 992 + (uint32_t)lround(700 * sin(2 * M_PI * (t / (2.0 + i)) + i));
             ch[4] = 1811;
+            for (int i = 5; i < 12; ++i) ch[i] = 992 + 200 * (i - 8);
             tx_.api->set_channels(ch);
 
             // A CPU stall (interrupts off) skips the slot timer: the endpoint misses this slot.

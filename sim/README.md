@@ -16,7 +16,7 @@ Runs a MurmurLRS (or stock ExpressLRS) transmitter and receiver against each oth
 | Radio channel | Modelled in `linksim.cpp`: free-space path loss plus environment loss, shared shadowing, slow fading per antenna or frequency, per-packet fading, a logistic packet-error curve around the rate's sensitivity |
 | Dual radios | Modelled in `linksim.cpp` and `endpoint.cpp`: one RF trial per receiving radio, interrupt order, and the second-packet check of `CheckForSecondPacket()` |
 
-Each endpoint is a shared library with its own copy of the firmware globals, so TX and RX run in one process without touching each other's state. Every decoded RC frame is compared with what the TX sent; a mismatch is counted as a channel error.
+Each endpoint is a shared library with its own copy of the firmware globals, so TX and RX run in one process without touching each other's state. The simulator compares CH1–12 with the transmitted values, allowing for quantization. CH6–12 have distinct fixed values so a switch in the wrong channel is detectable. The comparison skips the first second after a detected rate change while auxiliary channels refill.
 
 Not modelled: CPU time (so the ESP8285 interrupt budget is not tested), PFD timing drift, a search through more than two packet rates, dynamic power, MSP/MAVLink traffic, flight-controller failsafe delays, and physical boot time.
 
