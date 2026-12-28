@@ -223,7 +223,12 @@ state with every output (see Boot entropy).
   the main loop consumes at most one incoming fragment per iteration. Handshake
   HMAC/HKDF runs outside the shared critical section. Key publication, counters,
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
-- TX starts at boot and retries every ten seconds until an attempt completes.
+- TX starts at boot and normally retries after ten seconds. If the first six
+  fragments of one REPLY arrive in order in the last half second, the TX
+  waits up to another 440 ms for the rest. At 25 Hz with 1:2 telemetry, the
+  remaining five fragments need 400 ms. This wait cannot repeat within an
+  attempt. A partial message never authenticates the peer or installs keys.
+  An explicit restart still takes priority.
   Once the RX answers a HELLO, CONFIRM and READY get at least three seconds
   before that retry, even when the HELLO took most of the ten: after a TX reboot
   at 25Hz, the RX needs seconds to resync before it hears anything. Only the
@@ -380,8 +385,8 @@ and other confirmations during that wait, a replayed HELLO and CONFIRM of an
 abandoned exchange, sliced work in the session and the link adapter, and a scan
 of both session objects after activation for any eight bytes in a row of the
 ephemeral or shared secrets. Link adapter tests cover a probe that starts over
-while its key pair is computed, and a REPLY that arrives just before the
-ten-second retry. CI additionally runs AddressSanitizer
+while its key pair is computed, a REPLY that crosses the retry deadline,
+an incomplete REPLY and an explicit restart during that wait. CI additionally runs AddressSanitizer
 and UndefinedBehaviorSanitizer on the core and recovery adapter. The separate
 `test_murmur_ota` suite drives the production CRC/AEAD and session mailbox hooks.
 

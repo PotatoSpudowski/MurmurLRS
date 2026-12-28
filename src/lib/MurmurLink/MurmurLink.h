@@ -59,6 +59,7 @@ private:
     // TX: a probe is due but its key pair is still being computed. It stays due,
     // and the exchange the probe replaces is no longer sent.
     bool pairWait_ = false;
+    uint8_t lateReply_ = 0; // next expected fragment (ID and index), zero when idle
     // X25519 work per loop: about 0.2 ms, one ladder step at a time (one step takes
     // about that long on ESP8285 at 160 MHz, a fraction of it on ESP32).
     static constexpr uint16_t kSliceOps = 10;

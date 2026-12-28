@@ -610,6 +610,53 @@ void test_late_reply_finishes_before_retry() {
     TEST_ASSERT_EQUAL(1,txInstalls);
 }
 
+// At 25 Hz the receiver locks late. Its first REPLY spans 9.56 to
+// 10.36 seconds, with six fragments delivered before the normal retry.
+static void replyAcrossRetry(Pair &p, unsigned fragments) {
+    for (; p.time <= 10000; ++p.time) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.time >= 8800 && p.time % 80 == 0 && p.tx->takeFrame(f)) p.rx->receive(f);
+        if (p.time >= 9560 && p.time % 80 == 40 && p.rx->takeFrame(f) && fragments) {
+            p.tx->receive(f);
+            --fragments;
+        }
+    }
+    TEST_ASSERT_EQUAL(0,fragments);
+}
+void test_reply_crossing_retry_finishes_same_exchange() {
+    Pair p; replyAcrossRetry(p,6);
+    for (; p.time < 10400; ++p.time) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.time % 80 == 40 && p.rx->takeFrame(f)) p.tx->receive(f);
+    }
+    p.connect();
+    TEST_ASSERT_EQUAL(1,txInvalidations);
+    TEST_ASSERT_EQUAL(1,txInstalls);
+    TEST_ASSERT_EQUAL(1,rxInstalls);
+}
+void test_partial_reply_cannot_keep_deferring_retry() {
+    Pair p; replyAcrossRetry(p,6);
+    p.tx->poll(10001);
+    TEST_ASSERT_EQUAL(1,txInvalidations);
+    TEST_ASSERT_FALSE(p.tx->ready());
+    p.tx->poll(10441);
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+    TEST_ASSERT_EQUAL(0,txInstalls);
+}
+void test_short_reply_prefix_does_not_delay_retry() {
+    Pair p; replyAcrossRetry(p,5);
+    p.tx->poll(10001);
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+}
+void test_restart_preempts_late_reply() {
+    Pair p; replyAcrossRetry(p,6);
+    p.tx->requestRestart();
+    p.tx->poll(10001);
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+}
+
 // After our CONFIRM, one message the TX cannot use: a stale one, or one put together
 // from two messages under the same ID. Here a READY without a valid tag, under another
 // ID than the RX is using.
@@ -762,6 +809,10 @@ int main() {
     RUN_TEST(test_restarted_probe_stops_sending_dropped_exchange);
     RUN_TEST(test_good_downlink_during_pair_wait_ends_probe);
     RUN_TEST(test_late_reply_finishes_before_retry);
+    RUN_TEST(test_reply_crossing_retry_finishes_same_exchange);
+    RUN_TEST(test_partial_reply_cannot_keep_deferring_retry);
+    RUN_TEST(test_short_reply_prefix_does_not_delay_retry);
+    RUN_TEST(test_restart_preempts_late_reply);
     RUN_TEST(test_stray_message_after_confirm_does_not_restart_probe);
     RUN_TEST(test_stray_message_is_forgotten_once_the_exchange_completes);
     RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
