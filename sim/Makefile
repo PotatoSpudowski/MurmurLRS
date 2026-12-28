@@ -21,15 +21,27 @@ STOCK_SRC  := endpoint.cpp $(SRC)/lib/OTA/OTA.cpp $(SRC)/lib/CRC/crc.cpp
 MURMUR_CXX := $(SRC)/lib/MurmurLink/MurmurLink.cpp $(wildcard $(SRC)/lib/MurmurSession/*.cpp) \
               $(wildcard $(SRC)/lib/MurmurSession/vendor/*.cpp)
 MURMUR_C   := $(SRC)/lib/MurmurEncrypt/murmur.c $(SRC)/lib/MurmurEncrypt/ascon.c
-# endpoint.cpp models rx_main.cpp, so it follows the receiver rules of the tree being built.
+# endpoint.cpp models tx_main.cpp and rx_main.cpp, so it follows the rules of the tree being built.
 RX_MODEL   := $(shell grep -q murmurLinkProven $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_SYNC_GUARD)
+# The transmitter's: whether SYNCs go on after a rate change until telemetry is back, whether the
+# announcement fits the new rate's hop cycle, how late telemetry is before SYNCs come often again, whether
+# they go out in slot 3 of a hop instead of slot 2, for how many disconnect timeouts after a start the receiver
+# may miss a rate change, and how long (ms, slots) the transmitter then looks for it on each rate.
+TX_MODEL   := $(shell grep -q tlmSinceRateChange $(SRC)/src/tx_main.cpp 2>/dev/null && echo -DSIM_TX_SYNC_BURST)
+TX_MODEL   += $(shell grep -q SyncSpamAmountBeforeChange $(SRC)/src/tx_main.cpp 2>/dev/null && echo -DSIM_TX_LONG_ANNOUNCE)
+TX_MODEL   += $(shell sed -n 's/.*now - LastTLMpacketRecv_Ms > .*interval \* \([0-9]*\) \/ \([0-9]*\)U.*/-DSIM_TX_SYNC_OVERDUE=\1\/\2/p' $(SRC)/src/tx_main.cpp 2>/dev/null)
+TX_MODEL   += $(shell grep -q 'secondSpamSlot = 3' $(SRC)/src/tx_main.cpp 2>/dev/null && echo -DSIM_TX_SPAM_SLOT3)
+TX_MODEL   += $(shell sed -n 's/.*millis() - UartConnected_Ms < \([0-9]*\)U \* .*DisconnectTimeoutMs.*/-DSIM_TX_WAITS_FOR_RX=\1/p' $(SRC)/src/tx_main.cpp 2>/dev/null)
+TX_MODEL   += $(shell sed -n 's/.*lookTime = std::max<uint32_t>.\([0-9]*\), \([0-9]*\) \* .*interval.*/-DSIM_TX_LOOK_MS=\1 -DSIM_TX_LOOK_SLOTS=\2/p' $(SRC)/src/tx_main.cpp 2>/dev/null)
 
 ENDPOINTS := $(BUILD)/ep_tx_stock.so $(BUILD)/ep_rx_stock.so $(BUILD)/ep_tx_murmur.so $(BUILD)/ep_rx_murmur.so
 
-# The receiver's rules for rates: whether a save costs it the link, whether it stays while tentative, its
-# shortest stay on a rate, how long it remembers the old one, and its shortest stay where it hears packets.
+# The receiver's: whether a save costs it the link, whether it stays on a rate while tentative, whether it
+# needs data from after the SYNC to be connected, its shortest stay on a rate, how long it remembers the
+# old one, and its shortest stay where it hears packets.
 RX_MODEL  += $(shell grep -q murmurSaveTentative $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_KEEPS_LINK)
 RX_MODEL  += $(shell sed -n '/^static void cycleRfMode/,/^}/p' $(SRC)/src/rx_main.cpp 2>/dev/null | grep -q 'connectionState == tentative' && echo -DSIM_RX_TENTATIVE_STAYS)
+RX_MODEL  += $(shell grep -q 'LastValidPacket - murmurTentativeMillis' $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_NEEDS_NEW_DATA)
 RX_MODEL  += $(shell sed -n 's/.*murmurMinRateWait = \([0-9]*\);.*/-DSIM_RX_MIN_RATE_WAIT=\1/p' $(SRC)/src/rx_main.cpp 2>/dev/null)
 RX_MODEL  += $(shell sed -n 's/.*murmurOldRateMemory = \([0-9]*\);.*/-DSIM_RX_OLD_RATE_MEMORY=\1/p' $(SRC)/src/rx_main.cpp 2>/dev/null)
 RX_MODEL  += $(shell sed -n 's/.*murmurHeardWait = \([0-9]*\);.*/-DSIM_RX_HEARD_WAIT=\1/p' $(SRC)/src/rx_main.cpp 2>/dev/null)
@@ -65,8 +77,8 @@ $(BUILD)/murmur_c.o: $(MURMUR_C) $(HDRS)
 	$(CC) $(CFLAGS_EP) -c $(SRC)/lib/MurmurEncrypt/ascon.c -o $(BUILD)/ascon.o
 	ld -r $(BUILD)/murmur.o $(BUILD)/ascon.o -o $@
 
-$(BUILD)/ep_tx_murmur.so: $(STOCK_SRC) $(MURMUR_CXX) $(BUILD)/murmur_c.o $(GEN)/murmur_key_generated.h endpoint_api.h $(HDRS)
-	$(CXX) $(CXXFLAGS_EP) -DMURMUR_ENCRYPT -DTARGET_TX -DSIM_TX -shared -Wl,-Bsymbolic \
+$(BUILD)/ep_tx_murmur.so: $(STOCK_SRC) $(MURMUR_CXX) $(BUILD)/murmur_c.o $(GEN)/murmur_key_generated.h endpoint_api.h $(SRC)/src/tx_main.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS_EP) -DMURMUR_ENCRYPT $(TX_MODEL) -DTARGET_TX -DSIM_TX -shared -Wl,-Bsymbolic \
 		$(STOCK_SRC) $(MURMUR_CXX) $(BUILD)/murmur_c.o -o $@
 
 $(BUILD)/ep_rx_murmur.so: $(STOCK_SRC) $(MURMUR_CXX) $(BUILD)/murmur_c.o $(GEN)/murmur_key_generated.h endpoint_api.h $(SRC)/src/rx_main.cpp $(HDRS)
