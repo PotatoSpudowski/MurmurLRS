@@ -24,6 +24,26 @@ inline void MurmurLink::startPass(uint8_t fragments)
     cursor_ = (pass % fragments) * fragments;
 }
 
+// Take the ID from the message's random bytes: a rebooted sender does not start again at the IDs of its previous
+// session, and a message sent again after another one keeps its ID, so the peer keeps its fragments. The peer may also
+// still have fragments of our messages before this one. With the same ID they would get mixed up, so then it takes
+// another one.
+uint8_t MurmurLink::transferId(const uint8_t random[2])
+{
+    const uint16_t message = random[0] | random[1] << 8; // enough to know it again
+    uint8_t id = random[0] & 15;
+    uint32_t taken = 0;
+    for (uint8_t i = 0; i < kLatest; ++i) {
+        if (ids_[i] < 16 && latest_[i] == message) return ids_[i];
+        taken |= 1UL << ids_[i];
+    }
+    while (taken >> id & 1) id = (id + 1) & 15;
+    latest_[oldest_] = message;
+    ids_[oldest_] = id;
+    oldest_ = (oldest_ + 1) % kLatest;
+    return id;
+}
+
 void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
 {
     uint8_t wire[50];
@@ -31,10 +51,7 @@ void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
     MurmurLock lock;
     if (!output_ || memcmp(wire, outgoing_, 50)) {
         memcpy(outgoing_, wire, 50);
-        // Take the ID from the message's random bytes: a rebooted sender does not
-        // start again at the IDs of its previous session, and a message sent again
-        // after another one keeps its ID, so the peer keeps its fragments.
-        id_ = wire[2] & 15;
+        id_ = transferId(wire + 2);
         memcpy(&dice_, wire + 2, 4);
         dice_ |= 1;
         startPass(fragments);

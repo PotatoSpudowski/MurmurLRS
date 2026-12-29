@@ -396,7 +396,7 @@ void test_overflow_and_malformed_frames_are_bounded() {
     for (unsigned i=0;i<20;++i) p.step();
     p.connect(true);
     TEST_ASSERT_EQUAL(1,rxInstalls);
-    TEST_ASSERT_LESS_THAN(768,sizeof(MurmurLink));
+    TEST_ASSERT_LESS_THAN(784,sizeof(MurmurLink));
 }
 void test_counter_exhaustion_requests_fresh_session() {
     Pair p; p.connect();
@@ -589,6 +589,34 @@ void test_message_shows_that_the_peer_is_there() {
         if (p.rx->takeFrame(frame)) p.tx->receive(frame);
     }
     TEST_ASSERT_EQUAL(MurmurLink::Message,last); // CONFIRM
+}
+
+// The peer may still have fragments of our last messages. With the same ID they would get into the new one, so that one
+// takes another ID. One that goes out again keeps its own, because then those fragments are good.
+void test_messages_in_a_row_have_different_ids() {
+    Pair p;
+    uint8_t ids[400], hello[2][7][6], reply[2] = {};
+    for (unsigned n=0; n<400; ++n) {
+        p.tx->requestRestart();
+        for (int k=0; k<3; ++k) p.tx->poll(p.time);
+        uint8_t f[6];
+        for (unsigned sent=0; sent!=0x7F; sent |= 1 << (f[0] & 15)) {
+            TEST_ASSERT_TRUE(p.tx->takeFrame(f));
+            memcpy(hello[n & 1][f[0] & 15],f,6);
+        }
+        ids[n] = f[0] >> 4;
+        for (unsigned k=1; k<=4 && k<=n; ++k) TEST_ASSERT_NOT_EQUAL(ids[n - k],ids[n]);
+        const auto answer = [&](unsigned to) {
+            for (auto &x : hello[to & 1]) { p.rx->receive(x); p.rx->poll(p.time); }
+            TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+            return (uint8_t)(f[0] >> 4);
+        };
+        reply[n & 1] = answer(n);
+        if (!n) continue;
+        TEST_ASSERT_NOT_EQUAL(reply[0],reply[1]);
+        TEST_ASSERT_EQUAL(reply[(n + 1) & 1],answer(n + 1)); // the HELLO before comes in once more
+        TEST_ASSERT_EQUAL(reply[n & 1],answer(n));
+    }
 }
 
 // One TX and up to three RXs with the same phrase, at 200 packets per second. If several RXs send in the same slot,
@@ -1198,6 +1226,7 @@ int main() {
     RUN_TEST(test_stray_message_is_forgotten_once_the_exchange_completes);
     RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
     RUN_TEST(test_message_shows_that_the_peer_is_there);
+    RUN_TEST(test_messages_in_a_row_have_different_ids);
     RUN_TEST(test_every_other_slot_is_free_with_several_receivers);
     RUN_TEST(test_equally_strong_receivers);
     RUN_TEST(test_second_receiver_takes_nothing_from_the_first);

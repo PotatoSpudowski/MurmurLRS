@@ -154,6 +154,10 @@ private:
     void pollRx(uint32_t now);
     void call(uint32_t now, uint16_t to, bool renew);
     void publish(const uint8_t message[MurmurSession::MessageSize]);
+    static constexpr uint8_t kLatest = 4;
+    uint16_t latest_[kLatest] = {}; // two random bytes of each of our latest messages
+    uint8_t ids_[kLatest] = {16, 16, 16, 16}, oldest_ = 0; // their transfer IDs (16: none), and which one is the oldest
+    uint8_t transferId(const uint8_t random[2]);
     void finished(uint32_t now, bool newUplink);
 };
 
