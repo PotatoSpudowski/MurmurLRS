@@ -3,8 +3,18 @@
 #include "targets.h"
 #include "MurmurSession.h"
 
+// For what interrupts call only when a handshake frame comes in or goes out. The ESP32 TX has hardly any instruction
+// RAM left, so there it is in flash, like the cipher. That is safe: the interrupts are off while flash is being
+// written, because they are registered without ESP_INTR_FLAG_IRAM.
+#if defined(TARGET_TX) && defined(PLATFORM_ESP32)
+#define MURMUR_HANDSHAKE_ATTR
+#else
+#define MURMUR_HANDSHAKE_ATTR ICACHE_RAM_ATTR
+#endif
+
 // Main-loop handshake with bounded ISR mailboxes. Call begin/poll only from the
-// loop task. The radio ISR may call receive/takeFrame/authenticated/ready.
+// loop task. The ISRs hold the lock when they call receive/takeFrame/authenticated/requestRestart/sync. What only
+// reads flags needs no lock, because the ISRs run on the core of the loop task.
 //
 // Every RX with the phrase can read the TX's packets. The first one makes their key together with the TX, and any
 // other one gets that key in its own exchange. So an exchange with one RX takes nothing away from another.
@@ -22,28 +32,36 @@ public:
     enum Heard : uint8_t { Nothing, Envelope, Fragment, Message };
     // count: TX only, of its latest packet
     Heard poll(uint32_t now, uint32_t count = 0);
-    void ICACHE_RAM_ATTR receive(const uint8_t frame[6]);
+    void MURMUR_HANDSHAKE_ATTR receive(const uint8_t frame[6]);
     // part: a bit for what only this slot and few others carry of the RC data (a switch), 0 if they are all the same
     bool ICACHE_RAM_ATTR takeFrame(uint8_t frame[6], uint8_t part = 0);
     void ICACHE_RAM_ATTR authenticated();
-    bool ICACHE_RAM_ATTR ready() const;
-    bool ICACHE_RAM_ATTR hasAuthenticatedData() const;
-    void ICACHE_RAM_ATTR requestRestart();
+    bool ready() const; // not for ISRs
     // The envelope for a slot with nothing to send. From an RX it asks for an exchange. It also says which fragments
     // of the peer's message have come in, so that the peer sends the missing ones first.
-    void ICACHE_RAM_ATTR idleFrame(uint8_t frame[6]) const;
-    // RX: a SYNC came in, TX: one goes out. The next odd telemetry slot is for an RX without keys, so that it can
-    // ask for them after the SYNC that it has waited for, also when another RX has the telemetry.
-    void ICACHE_RAM_ATTR sync();
-    bool ICACHE_RAM_ATTR sendsData() const; // the peer can read our packets
+    void MURMUR_HANDSHAKE_ATTR idleFrame(uint8_t frame[6]) const;
     // Once per telemetry slot. RX: whether it is ours. TX: whether the RX with the telemetry has to send.
     // slot: its number, the same at both ends. many: the ratio is 1:2, as in an exchange
     bool ICACHE_RAM_ATTR useSlot(uint8_t slot, bool many = true);
-    bool ICACHE_RAM_ATTR busy() const; // an exchange needs many telemetry slots
-    bool ICACHE_RAM_ATTR needsKey() const; // RX: it can't read the TX's packets, or is in an exchange
-    bool ICACHE_RAM_ATTR company() const; // TX: an RX that we don't hear may be waiting for us
-    bool ICACHE_RAM_ATTR several() const; // TX: there is more than one RX, so one that we don't hear may be flying
-    bool ICACHE_RAM_ATTR fresh() const; // TX: it has just started, so other RXs may still need its new key
+
+    // ISRs call these, too, so they become part of their callers and are in the same memory.
+    // RX: a SYNC came in, TX: one goes out. The next odd telemetry slot is for an RX without keys, so that it can
+    // ask for them after the SYNC that it has waited for, also when another RX has the telemetry.
+    __attribute__((always_inline)) void sync() { if (!tx_) heard_ = true; free_ = true; }
+    __attribute__((always_inline)) void requestRestart() { restart_ = true; ready_ = false; }
+    __attribute__((always_inline)) bool hasAuthenticatedData() const { return ready_ && haveData_; }
+    // The peer can read our packets
+    __attribute__((always_inline)) bool sendsData() const { return tx_ ? shared_ : !asks(); }
+    // An exchange needs many telemetry slots
+    __attribute__((always_inline)) bool busy() const { return output_ || (tx_ ? !ready_ || waits_ : asks()); }
+    // RX: it can't read the TX's packets, or is in an exchange
+    __attribute__((always_inline)) bool needsKey() const { return !ready_ || wrongKeys_ || output_; }
+    // TX: an RX that we don't hear may be waiting for us
+    __attribute__((always_inline)) bool company() const { return tx_ && shared_ && (others_ || recent_); }
+    // TX: there is more than one RX, so one that we don't hear may be flying
+    __attribute__((always_inline)) bool several() const { return tx_ && others_; }
+    // TX: it has just started, so other RXs may still need its new key
+    __attribute__((always_inline)) bool fresh() const { return tx_ && sharing_; }
 #if defined(TARGET_NATIVE)
     // Host builds (tests, simulator) give each poll a fixed amount of X25519 work,
     // in field multiplications, in place of a time slice. 0xFFFF: finish it at once.
@@ -54,7 +72,16 @@ private:
     MurmurSessionFrames assembler_;
     Install install_;
     Invalidate invalidate_;
-    bool tx_, started_ = false;
+    // A firmware is one end only. As a constant, this leaves the code of the other end out of it. That matters on the
+    // ESP32, where the TX has hardly any instruction RAM left.
+#if defined(TARGET_NATIVE)
+    const bool tx_;
+#elif defined(TARGET_TX)
+    static constexpr bool tx_ = true;
+#else
+    static constexpr bool tx_ = false;
+#endif
+    bool started_ = false;
     bool haveData_ = false, healthy_ = false, ready_ = false, goodData_ = false, restart_ = false;
     bool noEntropy_ = false; // TX: the last start got no key pair; retry after 10 s
     bool waits_ = false; // TX: the key pair for the next HELLO is still being computed
@@ -124,7 +151,7 @@ private:
     bool rest_ = false;
     uint32_t dice_;
     bool rests(uint8_t slot, bool many);
-    void startPass(uint8_t fragments);
+    __attribute__((always_inline)) void startPass(uint8_t fragments);
 
     // Fragments that have come in, as in MurmurSessionFrames::got(): of the peer's message, and of ours.
     // Nothing vouches for what the peer says. So it counts for one round, and even then one frame in seven
@@ -135,12 +162,12 @@ private:
     bool hinted_ = false; // the last slot said what has come in
     // A REPLY to an earlier HELLO is of no use, so the TX doesn't spend slots of the new HELLO on it.
     uint8_t oldReply_ = 16; // its ID (16: none)
-    void ICACHE_RAM_ATTR peerHas(const uint8_t frame[6]);
+    void MURMUR_HANDSHAKE_ATTR peerHas(const uint8_t frame[6]);
 
     // Envelope: 15, then from an RX its short ID, and from the TX the tag of the telemetry key that it reads, with
     // these flags above it. The last two bytes say which fragments have come in.
     static constexpr uint8_t kFromTx = 0x80, kSilent = 0x40;
-    bool ICACHE_RAM_ATTR nextFrame(uint8_t frame[6], bool again);
+    __attribute__((always_inline)) bool nextFrame(uint8_t frame[6], bool again);
     bool asks() const { return !ready_ || asking_ || wrongKeys_; } // RX
     bool confirms() const { return output_ && (outgoing_[1] == 3 || outgoing_[1] == 5); } // TX: CONFIRM or GRANT
     void pollTx(uint32_t now);

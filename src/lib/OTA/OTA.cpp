@@ -28,7 +28,13 @@ alignas(MurmurLink) static uint8_t murmur_link_storage[sizeof(MurmurLink)];
 static MurmurLink *murmur_link;
 static uint32_t murmur_nonce_epoch;
 static uint8_t  murmur_prev_nonce;
+#if defined(TARGET_NATIVE)
 static bool     murmur_is_tx = false;
+#elif defined(TARGET_TX) // see tx_ in MurmurLink.h
+static constexpr bool murmur_is_tx = true;
+#else
+static constexpr bool murmur_is_tx = false;
+#endif
 static bool     murmur_key_ready = false; // for our packets, and on the RX for those of the peer as well
 static bool     murmur_receive_ready = false;
 static murmur_replay_t murmur_replay_state;
@@ -119,11 +125,12 @@ static GeneratePacketCrc_t OriginalGenerateCrc;
 
 static uint32_t ICACHE_RAM_ATTR MurmurGetCounter()
 {
-    if (OtaNonce < murmur_prev_nonce && (murmur_prev_nonce - OtaNonce) > 128) {
+    const uint8_t nonce = OtaNonce;
+    if (nonce < murmur_prev_nonce && (murmur_prev_nonce - nonce) > 128) {
         murmur_nonce_epoch++;
     }
-    murmur_prev_nonce = OtaNonce;
-    return (murmur_nonce_epoch << 8) | (uint32_t)OtaNonce;
+    murmur_prev_nonce = nonce;
+    return (murmur_nonce_epoch << 8) | (uint32_t)nonce;
 }
 
 static void MurmurInvalidateSession()
@@ -220,7 +227,9 @@ void MurmurInit(bool is_tx, MurmurSession::Random random, void *context, uint32_
     // Called before radio callbacks can run. Reinitialization in native tests
     // models reboot; firmware never resets a live link from cleartext SYNC.
     if (murmur_link) murmur_link->~MurmurLink();
+#if defined(TARGET_NATIVE)
     murmur_is_tx = is_tx;
+#endif
     murmur_last_busy = true;
     MurmurInvalidateSession();
     murmur_link = new (murmur_link_storage) MurmurLink(is_tx, murmur_build_key,
@@ -283,7 +292,7 @@ MurmurLink::Heard MurmurPoll(uint32_t now)
     return heard;
 }
 
-bool ICACHE_RAM_ATTR MurmurSessionReady()
+bool MurmurSessionReady()
 {
     return murmur_link && murmur_link->ready();
 }
@@ -656,7 +665,7 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
         if (!murmur_decrypt_packet(murmur_receive_key, candidate, ad_header, direction,
                                   payload, payload_len, received_mac, mac_bits)) continue;
         const bool kept = !murmur_epoch_locked && murmur_count_kept && candidate == expected;
-        const bool moved = murmur_in_step && candidate - expected + 1 > 1;
+        const bool moved = !murmur_is_tx && murmur_in_step && candidate - expected + 1 > 1;
         // On the TX a match at the second attempt is the third packet with this distance.
         if (murmur_epoch_locked || (murmur_is_tx && attempt) || kept) {
             murmur_replay_t replay = murmur_replay_state;
@@ -672,7 +681,7 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
             }
             murmur_replay_state = replay;
             murmur_epoch_locked = murmur_in_step = true;
-            murmur_out_of_step |= moved;
+            if (moved) murmur_out_of_step = true;
             MurmurForgetUnmatched();
             murmur_nonce_epoch = epoch;
             murmur_prev_nonce = candidate_nonce;
@@ -697,7 +706,7 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
         murmur_nonce_epoch = epoch;
         murmur_prev_nonce = candidate_nonce;
         murmur_epoch_locked = true;
-        murmur_out_of_step |= moved;
+        if (moved) murmur_out_of_step = true;
         MurmurForgetUnmatched();
         murmur_replay_state = murmur_acquire_replay;
         if (murmur_link) murmur_link->authenticated();
