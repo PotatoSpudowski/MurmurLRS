@@ -7,8 +7,12 @@ static uint8_t master[16] = {1,2,3,4};
 static uint8_t txUp[16], txDown[16], rxUp[16], rxDown[16];
 static unsigned txInstalls, rxInstalls, txInvalidations, rxInvalidations;
 static bool txKeyed, rxKeyed; // keys installed in the OTA layer
-static void txInstall(const uint8_t *u, const uint8_t *d) { ++txInstalls; txKeyed = true; memcpy(txUp,u,16); memcpy(txDown,d,16); }
-static void rxInstall(const uint8_t *u, const uint8_t *d) { ++rxInstalls; rxKeyed = true; memcpy(rxUp,u,16); memcpy(rxDown,d,16); }
+// The TX has a new key for its packets as soon as it sends CONFIRM, and one for the telemetry after READY.
+static void txInstall(const uint8_t *u, const uint8_t *d, uint32_t) {
+    if (u) { ++txInstalls; txKeyed = true; memcpy(txUp,u,16); }
+    if (d) memcpy(txDown,d,16);
+}
+static void rxInstall(const uint8_t *u, const uint8_t *d, uint32_t) { ++rxInstalls; rxKeyed = true; if (u) memcpy(rxUp,u,16); memcpy(rxDown,d,16); }
 static void txInvalidate() { ++txInvalidations; txKeyed = false; }
 static void rxInvalidate() { ++rxInvalidations; rxKeyed = false; }
 struct Random { uint32_t count; bool fail = false; unsigned failed = 0; explicit Random(uint32_t n) : count(n) {} };
@@ -26,41 +30,49 @@ struct Pair {
     std::unique_ptr<MurmurLink> tx, rx;
     uint32_t time = 0;
     unsigned rcSlots = 0; // uplink slots that carried RC on installed keys
+    unsigned gap = 0, longest = 0; // slots in a row without RC at the RX
+    bool heard = true, hears = true; // the RX
+    uint8_t rxId = 0; // of its latest fragment
     Pair() {
         txInstalls = rxInstalls = txInvalidations = rxInvalidations = 0;
         bootTx(); bootRx();
     }
     void bootTx() { txKeyed = false; tx.reset(new MurmurLink(true,master,randomBytes,&a,txInstall,txInvalidate)); }
-    void bootRx() { rxKeyed = false; rx.reset(new MurmurLink(false,master,randomBytes,&b,rxInstall,rxInvalidate)); }
-    // A keyless RX sends idle envelopes (index 15), as MurmurPrepareSessionPacket does.
+    void bootRx() { rxKeyed = false; rx.reset(new MurmurLink(false,master,randomBytes,&b,rxInstall,rxInvalidate,0xa0001)); }
+    bool connected() const { return tx->ready() && rx->ready() && !memcmp(txUp,rxUp,16) && !memcmp(txDown,rxDown,16); }
+    // One slot of the TX and one for telemetry. Without good keys the RX sends idle envelopes, as
+    // MurmurPrepareSessionPacket does.
     void step(bool loss = false, bool data = true, bool downlink = true) {
         tx->poll(time); rx->poll(time);
         uint8_t f[6];
-        const bool txSession = tx->takeFrame(f);
-        if (!txSession && txKeyed) ++rcSlots;
-        if (txSession && (!loss || time % 70 != 0)) {
+        const bool txSession = tx->takeFrame(f), rc = !txSession && tx->sendsData();
+        if (rc) ++rcSlots;
+        if (txSession && hears && (!loss || time % 70 != 0)) {
             rx->receive(f);
             if (loss && time % 110 == 0) rx->receive(f);
         }
-        const bool rxSends = rx->takeFrame(f);
-        if (!rxSends && !rx->ready()) { memset(f, 0, 6); f[0] = 15; }
-        if ((rxSends || !rx->ready()) && downlink && (!loss || time % 90 != 0)) {
+        ++gap;
+        if (rc && data && hears && rxKeyed && !memcmp(txUp,rxUp,16)) { rx->authenticated(); gap = 0; }
+        if (gap > longest) longest = gap;
+        const uint8_t number = time / 10 % 128;
+        tx->useSlot(number);
+        downlink = downlink && heard;
+        const bool rxUses = rx->useSlot(number), rxSends = rxUses && rx->takeFrame(f), telemetry = rxUses && !rxSends && rx->sendsData();
+        if (rxUses && !rxSends && !telemetry) rx->idleFrame(f);
+        if (rxSends) rxId = f[0] >> 4;
+        if (rxUses && !telemetry && downlink && (!loss || time % 90 != 0)) {
             tx->receive(f);
             if (loss && time % 130 == 0) tx->receive(f);
         }
-        if (data && txKeyed && rxKeyed && !memcmp(txUp,rxUp,16)) {
-            rx->authenticated();
-            if (downlink) tx->authenticated();
-        }
+        if (telemetry && data && downlink && !memcmp(txDown,rxDown,16)) tx->authenticated();
         time += 10;
     }
-    void connect(bool loss = false) {
-        for (unsigned i=0; i<2500; ++i) {
-            step(loss);
-            if (tx->ready() && rx->ready() && !memcmp(txUp,rxUp,16)) return;
-        }
-        TEST_FAIL_MESSAGE("Session did not converge");
+    void wait(uint32_t ms) { for (const uint32_t end = time + ms; time != end; ) step(); }
+    void connectWithin(uint32_t ms, bool loss = false) {
+        for (const uint32_t start = time; !connected(); step(loss))
+            if (time - start >= ms) TEST_FAIL_MESSAGE("Session did not converge");
     }
+    void connect(bool loss = false) { connectWithin(25000, loss); }
 };
 
 void test_link_loss_duplicates_and_no_reinstallation() {
@@ -119,7 +131,7 @@ void test_rx_reboot_rekeys_within_seconds() {
     uint8_t old[16]; memcpy(old,txUp,16);
     p.bootRx();
     unsigned steps = 0;
-    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+    while (!p.connected()) {
         p.step();
         TEST_ASSERT_LESS_THAN(300,++steps); // 3 s
     }
@@ -153,52 +165,50 @@ void test_forged_idle_envelopes_cannot_drop_keys() {
     TEST_ASSERT_TRUE(txKeyed && rxKeyed && !memcmp(txUp,rxUp,16));
     TEST_ASSERT_EQUAL(invalidations,txInvalidations);
 }
-// A REPLY that arrives after authenticated downlink cancelled the probe is
-// stale. It must not start CONFIRM on every slot and stop RC with no retry.
-void test_late_reply_after_cancelled_probe_keeps_rc() {
+// A REPLY that arrives when the TX calls nobody any more is stale. It may start a new call, but that must leave
+// RC at least every other slot, and all of them again when nobody answers.
+void test_late_reply_keeps_rc() {
+    Random d{400};
+    MurmurLink other(false, master, randomBytes, &d, [](const uint8_t *, const uint8_t *, uint32_t) {}, [] {}, 0xb0002);
     Pair p; p.connect();
     uint8_t old[16]; memcpy(old,txUp,16);
     const uint8_t idle[6] = {15};
-    for (unsigned i=0;i<150;++i) { p.tx->receive(idle); p.step(false,true,false); }
-    TEST_ASSERT_FALSE(p.tx->ready()); // probing on the current keys
-    // The RX answers the HELLO; its REPLY is held back by the jammed downlink.
-    uint8_t reply[40][6]; unsigned n = 0;
-    for (unsigned i=0;n<40 && i<2000;++i, p.time += 10) {
-        p.tx->poll(p.time); p.rx->poll(p.time);
+    p.tx->receive(idle);
+    uint8_t reply[20][6]; unsigned n = 0;
+    for (unsigned i=0;n<20 && i<2000;++i, p.time += 10) {
+        p.tx->poll(p.time); other.poll(p.time);
         uint8_t f[6];
-        if (p.tx->takeFrame(f)) p.rx->receive(f);
-        if (p.rx->takeFrame(f)) memcpy(reply[n++], f, 6);
+        if (p.tx->takeFrame(f)) other.receive(f);
+        if (other.takeFrame(f)) memcpy(reply[n++], f, 6); // held back
     }
-    TEST_ASSERT_EQUAL(40,n);
-    p.tx->authenticated(); p.tx->poll(p.time += 10); // cancels the probe
-    TEST_ASSERT_TRUE(p.tx->ready());
-    for (unsigned i=0;i<n;++i) { p.tx->receive(reply[i]); p.tx->poll(p.time += 10); }
-    unsigned rc = 0;
-    for (unsigned i=0;i<100;++i) { uint8_t f[6]; p.tx->poll(p.time += 10); if (!p.tx->takeFrame(f)) ++rc; }
-    TEST_ASSERT_EQUAL(100,rc);
+    TEST_ASSERT_EQUAL(20,n);
+    p.wait(3000);
+    TEST_ASSERT_TRUE(p.tx->ready()); // that call is over
+    for (unsigned i=0;i<n;++i) { p.tx->receive(reply[i]); p.step(); }
+    p.rcSlots = 0;
+    p.wait(3000);
+    TEST_ASSERT_GREATER_THAN(149,p.rcSlots);
+    p.rcSlots = 0;
+    p.wait(1000);
+    TEST_ASSERT_EQUAL(100,p.rcSlots);
+    TEST_ASSERT_EQUAL(1,txInstalls);
     TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
 }
-// A rebooted RX that answers the HELLO of a cancelled probe repeats that REPLY and
-// sends no idle envelopes. The TX must start a fresh probe and rekey.
-void test_rebooted_rx_answering_cancelled_probe_rekeys() {
+// A rebooted RX that answers the HELLO of a call that is over repeats that REPLY and
+// sends no idle envelopes. The TX must call it again.
+void test_rebooted_rx_answering_old_call_rekeys() {
     Pair p; p.connect();
     const uint8_t idle[6] = {15};
-    for (unsigned i=0;i<150;++i) { p.tx->receive(idle); p.step(false,true,false); }
-    TEST_ASSERT_FALSE(p.tx->ready()); // probing on the current keys
+    p.tx->receive(idle);
     uint8_t hello[20][6]; unsigned n = 0; // two passes: every fragment at least once
     for (unsigned i=0;n<20 && i<400;++i) { uint8_t f[6]; p.tx->poll(p.time += 10); if (p.tx->takeFrame(f)) memcpy(hello[n++], f, 6); }
     TEST_ASSERT_EQUAL(20,n);
-    p.tx->authenticated(); p.tx->poll(p.time += 10); // cancels the probe
+    p.wait(3000);
     TEST_ASSERT_TRUE(p.tx->ready());
-    for (unsigned i=0;i<50;++i) p.step();
     uint8_t prev[16]; memcpy(prev,txUp,16);
     p.bootRx();
     for (unsigned i=0;i<n;++i) { p.rx->receive(hello[i]); p.rx->poll(p.time); }
-    unsigned steps = 0;
-    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
-        p.step();
-        TEST_ASSERT_LESS_THAN(500,++steps); // 5 s
-    }
+    p.connectWithin(3000);
     TEST_ASSERT_NOT_EQUAL(0,memcmp(prev,txUp,16));
 }
 // The RX reboots after answering a HELLO but before the CONFIRM arrives: it can
@@ -224,18 +234,15 @@ void test_rx_reboot_during_handshake_restarts_at_once() {
         if (keyed) { p.connect(); p.bootRx(); }
         rebootRxDuringConfirm(p);
         unsigned steps = 0;
-        while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+        while (!p.connected()) {
             p.step();
             TEST_ASSERT_LESS_THAN(300,++steps); // 3 s, not 10
         }
     }
 }
-// The TX probes without downlink, the RX answers, and the TX sends CONFIRM. None of
-// its fragments reaches the RX; they are returned.
-static void probeUntilConfirm(Pair &p, uint8_t confirm[4][6]) {
-    const uint8_t idle[6] = {15};
-    for (unsigned i=0;i<150 && p.tx->ready();++i) { p.tx->receive(idle); p.step(false,true,false); }
-    TEST_ASSERT_FALSE(p.tx->ready());
+// The RX has rebooted, the TX calls it and sends CONFIRM. None of its fragments reaches the RX; they are returned.
+static void callUntilConfirm(Pair &p, uint8_t confirm[4][6]) {
+    p.bootRx();
     unsigned got = 0; // a bit per fragment
     for (unsigned i=0; got != 15 && i<2000; ++i, p.time += 10) {
         p.tx->poll(p.time); p.rx->poll(p.time);
@@ -247,54 +254,44 @@ static void probeUntilConfirm(Pair &p, uint8_t confirm[4][6]) {
                 got |= 1 << (f[0] & 15);
             } else p.rx->receive(f);
         }
-        if (p.rx->takeFrame(f)) p.tx->receive(f);
+        if (!p.rx->takeFrame(f)) p.rx->idleFrame(f);
+        p.tx->receive(f);
     }
     TEST_ASSERT_EQUAL(15,got);
 }
-// The RX no longer takes the CONFIRM, but it still has its keys and sends valid
-// downlink. The probe must end, and RC must get every uplink slot again.
-void test_unanswered_confirm_ends_with_good_downlink() {
+// The RX goes away before it gets the CONFIRM. The call must end, and RC must get every slot again.
+void test_unanswered_confirm_ends() {
     Pair p; p.connect();
-    uint8_t old[16]; memcpy(old,txUp,16);
-    uint8_t confirm[4][6]; probeUntilConfirm(p,confirm);
-    unsigned steps = 0;
-    while (!p.tx->ready()) {
-        uint8_t f[6];
-        p.tx->authenticated(); p.tx->poll(p.time += 10); p.tx->takeFrame(f);
-        TEST_ASSERT_LESS_THAN(1100,++steps); // the 10 s retry
-    }
-    p.rcSlots = 0;
-    for (unsigned i=0;i<100;++i) p.step();
-    TEST_ASSERT_EQUAL(100,p.rcSlots);
-    TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
-}
-// The TX dropped an exchange it had confirmed and, with valid downlink again, went back
-// to its keys. If that CONFIRM reaches the RX late, the RX switches to keys the TX does
-// not have and repeats READY. The TX must start a new probe and rekey.
-void test_late_confirm_of_dropped_exchange_rekeys() {
-    Pair p; p.connect();
-    uint8_t confirm[4][6]; probeUntilConfirm(p,confirm);
-    const uint8_t idle[6] = {15};
-    for (unsigned i=0;i<20;++i) { uint8_t f[6]; p.tx->receive(idle); p.tx->poll(p.time += 10); p.tx->takeFrame(f); }
-    p.tx->authenticated(); p.tx->poll(p.time += 10);
+    uint8_t confirm[4][6]; callUntilConfirm(p,confirm);
+    p.heard = p.hears = false;
+    p.wait(3000);
     TEST_ASSERT_TRUE(p.tx->ready());
-    for (unsigned i=0;i<100;++i) p.step();
-    TEST_ASSERT_EQUAL_MEMORY(txUp,rxUp,16);
-    for (unsigned i=0;i<4;++i) p.rx->receive(confirm[i]);
-    for (unsigned i=0;i<4;++i) p.rx->poll(p.time);
-    TEST_ASSERT_NOT_EQUAL(0,memcmp(txUp,rxUp,16));
-    unsigned steps = 0;
-    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
-        p.step();
-        TEST_ASSERT_LESS_THAN(500,++steps); // 5 s
-    }
+    p.rcSlots = 0;
+    p.wait(5000);
+    TEST_ASSERT_GREATER_THAN(490,p.rcSlots); // and one envelope per second
+}
+// The TX has given up on an exchange that it had confirmed. If that CONFIRM reaches the RX late, the RX has
+// the sticks, but a telemetry key that the TX does not know, and repeats READY. The TX must call it again.
+void test_late_confirm_of_dropped_exchange_brings_telemetry_back() {
+    Pair p; p.connect();
+    uint8_t confirm[4][6]; callUntilConfirm(p,confirm);
+    p.heard = p.hears = false;
+    p.wait(3000);
+    TEST_ASSERT_TRUE(p.tx->ready());
+    p.heard = p.hears = true;
+    for (unsigned i=0;i<4;++i) { p.rx->receive(confirm[i]); p.rx->poll(p.time); }
+    TEST_ASSERT_EQUAL_MEMORY(txUp,rxUp,16); // the sticks
+    TEST_ASSERT_NOT_EQUAL(0,memcmp(txDown,rxDown,16));
+    p.step(); p.longest = 0;
+    p.connectWithin(9000);
+    TEST_ASSERT_LESS_THAN(12,p.longest); // the sticks go on. Only the first pass of a GRANT takes all slots
 }
 // Right after an RX reboot, an old HELLO from an earlier session reaches the RX
 // before any of its idle envelopes reach the TX. The RX then repeats its REPLY and
 // sends no idle envelopes; the TX must still start a probe and rekey.
 void test_rx_answering_old_hello_after_reboot_still_rekeys() {
     Random c{300};
-    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
+    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *, uint32_t) {}, [] {});
     old.poll(0);
     uint8_t hello[10][6]; unsigned n = 0;
     for (uint8_t f[6]; n < 10 && old.takeFrame(f); ) memcpy(hello[n++], f, 6);
@@ -304,7 +301,7 @@ void test_rx_answering_old_hello_after_reboot_still_rekeys() {
     p.bootRx();
     for (unsigned i=0;i<n;++i) { p.rx->receive(hello[i]); p.rx->poll(p.time); }
     unsigned steps = 0;
-    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+    while (!p.connected()) {
         p.step();
         TEST_ASSERT_LESS_THAN(500,++steps); // 5 s
     }
@@ -318,7 +315,7 @@ void test_rx_in_another_exchange_after_confirm_restarts_at_once() {
     for (int mode = 0; mode < 4; ++mode) {
         const bool keyed = mode & 1, finish = mode & 2;
         Random c{300};
-        MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
+        MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *, uint32_t) {}, [] {});
         Pair p;
         if (keyed) { p.connect(); p.bootRx(); }
         rebootRxDuringConfirm(p);
@@ -331,7 +328,7 @@ void test_rx_in_another_exchange_after_confirm_restarts_at_once() {
             if (p.rx->takeFrame(f)) { answered = true; old.receive(f); }
         }
         unsigned steps = 0;
-        while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+        while (!p.connected()) {
             p.step();
             TEST_ASSERT_LESS_THAN(300,++steps); // 3 s
         }
@@ -341,31 +338,11 @@ void test_rx_in_another_exchange_after_confirm_restarts_at_once() {
 // with no authenticated downlink for seconds, the TX must not probe.
 void test_ready_repeats_without_downlink_do_not_probe() {
     Pair p;
-    for (unsigned i=0; !(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16)); ++i) {
+    for (unsigned i=0; !p.connected(); ++i) {
         p.step(false,false);
         TEST_ASSERT_LESS_THAN(2500,i);
     }
     for (unsigned i=0;i<300;++i) { p.step(false,false); TEST_ASSERT_TRUE(p.tx->ready()); }
-    TEST_ASSERT_EQUAL(1,txInstalls);
-}
-// A stray REPLY noted during a downlink gap is forgotten once authenticated
-// downlink returns: a later telemetry gap alone must not start a probe.
-void test_stray_reply_is_forgotten_after_good_downlink() {
-    Random c{300}, d{400};
-    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
-    MurmurLink other(false, master, randomBytes, &d, [](const uint8_t *, const uint8_t *) {}, [] {});
-    old.poll(0);
-    for (unsigned i=0;i<10;++i) { uint8_t f[6]; if (old.takeFrame(f)) other.receive(f); other.poll(0); }
-    uint8_t reply[10][6]; unsigned n = 0;
-    for (uint8_t f[6]; n < 10 && other.takeFrame(f); ) memcpy(reply[n++], f, 6);
-    TEST_ASSERT_EQUAL(10,n);
-    Pair p; p.connect();
-    for (unsigned i=0;i<110;++i) p.step(false,true,false); // 1.1 s without downlink
-    // One pass of the REPLY's seven fragments: the last poll completes it.
-    for (unsigned i=0;i<7;++i) { p.tx->receive(reply[i]); p.tx->poll(p.time += 10); }
-    p.tx->authenticated(); // downlink is back before the next poll
-    for (unsigned i=0;i<50;++i) p.step();
-    for (unsigned i=0;i<200;++i) { p.step(false,true,false); TEST_ASSERT_TRUE(p.tx->ready()); }
     TEST_ASSERT_EQUAL(1,txInstalls);
 }
 // Idle envelopes are not authenticated. Forged ones between a live RX's frames must
@@ -374,7 +351,7 @@ static unsigned establishSteps(bool forgeIdle) {
     Pair p;
     const uint8_t idle[6] = {15,0,0,0,0,0};
     unsigned steps = 0;
-    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+    while (!p.connected()) {
         p.step();
         if (forgeIdle) p.tx->receive(idle);
         TEST_ASSERT_LESS_THAN(2500,++steps);
@@ -419,7 +396,7 @@ void test_overflow_and_malformed_frames_are_bounded() {
     for (unsigned i=0;i<20;++i) p.step();
     p.connect(true);
     TEST_ASSERT_EQUAL(1,rxInstalls);
-    TEST_ASSERT_LESS_THAN(656,sizeof(MurmurLink));
+    TEST_ASSERT_LESS_THAN(768,sizeof(MurmurLink));
 }
 void test_counter_exhaustion_requests_fresh_session() {
     Pair p; p.connect();
@@ -472,52 +449,46 @@ static void strayReady(Pair &p, uint8_t rxId) {
                                  {uint8_t(id | 2),7,7,7,7,7},{uint8_t(id | 3),5,5,5,5,5}};
     for (unsigned i=0;i<4;++i) { p.tx->receive(ready[i]); p.tx->poll(p.time); }
 }
-// The TX probes after an RX reboot. The RX hears it only after 5.8 s, and its READY
-// comes only after the 10 s retry because the downlink fades. Returns how long the
-// probe took and how many HELLO passes the TX sent after its CONFIRM.
-static uint32_t probeWithLateReady(bool stray, unsigned *hellosAfterConfirm) {
+// The RX has rebooted and hears the TX only after 5.8 s. From its keys on, the downlink fades for some time.
+// Returns the time until telemetry is back after that.
+static uint32_t lateReady(bool stray, uint32_t fade) {
     Pair p; p.connect();
-    p.bootRx();
-    uint32_t probeAt = 0; bool confirmed = false, strayDone = !stray; uint8_t rxId = 0;
-    *hellosAfterConfirm = 0;
-    for (; !(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16)); p.time += 10) {
-        TEST_ASSERT_LESS_THAN(30000,p.time - probeAt);
-        p.tx->poll(p.time); p.rx->poll(p.time);
-        if (!probeAt && !p.tx->ready()) probeAt = p.time;
-        const uint32_t t = probeAt ? p.time - probeAt : 0;
-        uint8_t f[6];
-        if (p.tx->takeFrame(f)) {
-            if ((f[0] & 15) == 0) {
-                if (confirmed && f[2] == 1) ++*hellosAfterConfirm;
-                if (f[2] == 3) confirmed = true;
-            }
-            if (probeAt && t >= 5800) p.rx->receive(f);
-        }
-        const bool rxSends = p.rx->takeFrame(f);
-        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
-        if (rxSends) rxId = f[0] >> 4;
-        const bool fade = rxKeyed && t < 10500;
-        if ((rxSends || !p.rx->ready()) && !fade) p.tx->receive(f);
-        if (confirmed && !strayDone) { strayReady(p, rxId); strayDone = true; }
-    }
-    TEST_ASSERT_TRUE(strayDone);
-    TEST_ASSERT_EQUAL(2,rxInstalls); // once in connect(), once for the probe
-    return p.time - probeAt;
+    p.bootRx(); p.hears = false;
+    p.wait(5800);
+    p.hears = true;
+    for (unsigned i=0; !rxKeyed; ++i) { TEST_ASSERT_LESS_THAN(200,i); p.step(); }
+    p.heard = false;
+    if (stray) strayReady(p, p.rxId);
+    p.gap = p.longest = 0;
+    p.wait(fade);
+    p.heard = true;
+    const uint32_t start = p.time;
+    p.connectWithin(5000);
+    TEST_ASSERT_LESS_THAN(12,p.longest); // the sticks go on
+    return p.time - start;
 }
 // That one message must not make the TX drop an exchange the RX has completed.
 void test_stray_message_after_confirm_does_not_restart_probe() {
-    unsigned hellos;
-    const uint32_t clean = probeWithLateReady(false, &hellos);
-    TEST_ASSERT_EQUAL(0,hellos);
-    const uint32_t done = probeWithLateReady(true, &hellos);
-    TEST_ASSERT_EQUAL(0,hellos);
-    TEST_ASSERT_LESS_THAN(clean + 200,done);
+    for (int stray = 0; stray < 2; ++stray) {
+        TEST_ASSERT_LESS_THAN(200,lateReady(stray, 1500));
+        TEST_ASSERT_EQUAL(2,rxInstalls); // once in connect(), once for the probe
+        TEST_ASSERT_EQUAL(2,txInstalls);
+    }
+}
+// After 2 s without an answer the TX ends the exchange, so that the sticks get all slots. The RX has them, but a
+// telemetry key that the TX doesn't know. After the fade the TX says so, and calls it again.
+void test_telemetry_comes_back_after_ready_was_lost() {
+    lateReady(false, 2500);
+    TEST_ASSERT_EQUAL(3,rxInstalls);
+    lateReady(false, 20000);
+    TEST_ASSERT_EQUAL(3,rxInstalls);
+    TEST_ASSERT_EQUAL(2,txInstalls); // the key of the sticks stays
 }
 // Nor may it start a probe after the exchange completed, when telemetry then pauses.
 void test_stray_message_is_forgotten_once_the_exchange_completes() {
     Pair p;
     bool confirmed = false, strayDone = false; uint8_t rxId = 0;
-    for (unsigned i=0; !(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16)); ++i, p.time += 10) {
+    for (unsigned i=0; !p.connected(); ++i, p.time += 10) {
         TEST_ASSERT_LESS_THAN(2500,i);
         p.tx->poll(p.time); p.rx->poll(p.time);
         uint8_t f[6];
@@ -537,12 +508,11 @@ void test_stray_message_is_forgotten_once_the_exchange_completes() {
 }
 
 // The RX reboots while the probing TX waits for READY, and answers an old HELLO
-// instead. On a poor downlink one whole REPLY of that other exchange reaches
-// the TX every 3 s, and none of the RX's idle envelopes. The TX must still start over
-// by its 10 s retry.
+// instead. On a poor downlink eight packets of the RX in a row reach the TX every 3 s: one whole REPLY
+// of that other exchange, or idle envelopes. The TX must still start over within 10 s.
 void test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry() {
     Random c{300};
-    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
+    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *, uint32_t) {}, [] {});
     Pair p; p.connect(); p.bootRx();
     uint32_t probeAt = 0;
     for (unsigned i=0; !probeAt; ++i, p.time += 10) { // the TX starts its probe
@@ -575,7 +545,8 @@ void test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry() {
             p.rx->receive(f);
         }
         if (p.time % 3000 == 0) delivered = 0;
-        if (p.rx->takeFrame(f) && delivered < pass) { p.tx->receive(f); ++delivered; }
+        if (!p.rx->takeFrame(f)) p.rx->idleFrame(f);
+        if (delivered < pass) { p.tx->receive(f); ++delivered; }
     }
     p.connect();
 }
@@ -620,6 +591,396 @@ void test_message_shows_that_the_peer_is_there() {
     TEST_ASSERT_EQUAL(MurmurLink::Message,last); // CONFIRM
 }
 
+// One TX and up to three RXs with the same phrase, at 200 packets per second. If several RXs send in the same slot,
+// the TX hears the last one. An RX is in step with the TX from the first SYNC on that it hears.
+struct Air {
+    struct End {
+        Random random{0};
+        std::unique_ptr<MurmurLink> link;
+        uint8_t up[16], down[16];
+        bool keyed = false, inStep = false;
+        bool hears = true, heard = true; // the TX, by the TX
+        double weak = 0; // part of its packets that the TX doesn't hear
+        unsigned gap = 0, longest = 0; // slots in a row without RC
+        unsigned installs = 0, sent = 0, telemetry = 0; // slots that it has used, packets with its telemetry that came in
+    };
+    static End *at; // whose link is polled
+    static void install(const uint8_t *u, const uint8_t *d, uint32_t) {
+        if (u) { memcpy(at->up,u,16); at->keyed = true; ++at->installs; }
+        if (d) memcpy(at->down,d,16);
+    }
+    static void invalidate() { at->keyed = false; }
+    End e[4]; // 0: the TX
+    uint32_t slot = 0, lastSync = 0;
+    unsigned rc = 0, fragments = 0, envelopes = 0; // uplink slots
+    double loss = 0;
+    uint32_t seed = 1;
+    bool chance(double p) { seed = seed * 1664525 + 1013904223; return (seed >> 8) % 1000 < p * 1000; }
+    bool lost() { return chance(loss); }
+    explicit Air(int rxs = 1) { for (int k=0; k<=rxs; ++k) on(k); }
+    void on(int k) {
+        e[k] = End(); e[k].random.count = slot * 8 + 1000000 * (k + 1);
+        if (k) e[k].link.reset(new MurmurLink(false,master,randomBytes,&e[k].random,install,invalidate,0x10000 * k + 0x1000 + k));
+        else { e[0].link.reset(new MurmurLink(true,master,randomBytes,&e[0].random,install,invalidate)); for (int i=1; i<4; ++i) e[i].inStep = false; }
+    }
+    void off(int k) { e[k].link.reset(); e[k].keyed = false; }
+    bool sticks(int k) const { return e[k].link && e[k].gap < 20; }
+    bool telemetryOf(int k) const { return e[0].link->ready() && e[k].link->ready() && !memcmp(e[0].down,e[k].down,16); }
+    void step() {
+        const uint8_t nonce = slot;
+        for (End &x : e) if (x.link) { at = &x; x.link->poll(slot * 5, slot); }
+        const bool busy = e[0].link && e[0].link->busy();
+        const unsigned ratio = busy ? 2 : !e[0].link ? 64 : e[0].link->fresh() ? 8 : e[0].link->several() ? 16 : 64; // as UpdateTlmRatioEffective()
+        const uint8_t number = nonce / ratio; // of a telemetry slot
+        uint8_t f[6], from[6]; int loudest = 0; bool data = false;
+        if (nonce % ratio) { // the TX sends
+            const bool sync = e[0].link && slot - lastSync >= 160;
+            bool session = false;
+            if (sync) { lastSync = slot; e[0].link->sync(); }
+            else if (e[0].link) {
+                session = e[0].link->takeFrame(f);
+                data = !session && e[0].keyed && e[0].link->sendsData();
+                if (!session && !data) e[0].link->idleFrame(f);
+                ++((f[0] & 15) == 15 && !data ? envelopes : data ? rc : fragments);
+            }
+            for (int k=1; k<4; ++k) if (e[k].link) {
+                End &x = e[k];
+                ++x.gap;
+                if (e[0].link && x.hears && !lost()) {
+                    if (sync) { x.inStep = true; x.link->sync(); }
+                    else if (!x.inStep) ;
+                    else if (!data) x.link->receive(f);
+                    else if (x.keyed && !memcmp(x.up,e[0].up,16)) { x.link->authenticated(); x.gap = 0; }
+                }
+                if (x.gap > x.longest) x.longest = x.gap;
+            }
+        } else {
+            for (int k=1; k<4; ++k) if (e[k].link && e[k].inStep && e[k].link->useSlot(number)) {
+                End &x = e[k];
+                ++x.sent;
+                const bool session = x.link->takeFrame(f);
+                const bool tlm = !session && x.link->sendsData();
+                if (!session && !tlm) x.link->idleFrame(f);
+                if (x.heard && !(x.weak > 0 && chance(x.weak))) { loudest = k; data = tlm; memcpy(from,f,6); }
+            }
+            if (e[0].link) {
+                e[0].link->useSlot(number);
+                if (loudest && !lost()) {
+                    if (!data) e[0].link->receive(from);
+                    else if (telemetryOf(loudest)) { e[0].link->authenticated(); ++e[loudest].telemetry; }
+                }
+            }
+        }
+        ++slot;
+    }
+    void wait(double seconds) { for (uint32_t end = slot + seconds * 200; slot != end; ) step(); }
+    void fresh() { for (End &x : e) x.gap = x.longest = x.sent = x.telemetry = 0; rc = fragments = envelopes = 0; }
+    // Seconds until all RXs that are on have the sticks and keep them
+    double until(double limit) {
+        const uint32_t start = slot;
+        uint32_t since = slot;
+        for (;;) {
+            step();
+            bool all = true;
+            for (int k=1; k<4; ++k) if (e[k].link && (!sticks(k) || slot < 20)) all = false;
+            if (!all) since = slot;
+            if (slot - since >= 100) return (since - start) / 200.;
+            if (slot - start > limit * 200) TEST_FAIL_MESSAGE("An RX has no control");
+        }
+    }
+};
+Air::End *Air::at;
+
+// Another RX with the phrase comes on near the TX, where it is the louder one. It gets the sticks as well, and takes
+// neither those nor the telemetry away from the first one.
+void test_second_receiver_takes_nothing_from_the_first() {
+    Air air; air.until(3); air.wait(5);
+    uint8_t up[16], down[16]; memcpy(up,air.e[0].up,16); memcpy(down,air.e[0].down,16);
+    air.fresh();
+    air.on(2);
+    TEST_ASSERT_LESS_THAN(3,air.until(10));
+    air.wait(20);
+    TEST_ASSERT_LESS_THAN(4,air.e[1].longest); // 20 ms
+    TEST_ASSERT_TRUE(air.telemetryOf(1));
+    TEST_ASSERT_GREATER_THAN(20,air.e[1].telemetry);
+    TEST_ASSERT_EQUAL_MEMORY(up,air.e[2].up,16);
+    TEST_ASSERT_EQUAL_MEMORY(up,air.e[0].up,16);
+    TEST_ASSERT_EQUAL_MEMORY(down,air.e[0].down,16);
+    air.off(2); air.fresh();
+    air.wait(20);
+    TEST_ASSERT_LESS_THAN(4,air.e[1].longest);
+}
+// Even if the TX can't hear the first one: it doesn't have to know or do anything.
+void test_unheard_receiver_keeps_the_sticks() {
+    Air air; air.until(3); air.wait(5);
+    air.e[1].heard = false;
+    air.fresh();
+    air.wait(2);
+    air.on(2);
+    air.until(5);
+    air.wait(60);
+    TEST_ASSERT_LESS_THAN(4,air.e[1].longest);
+    TEST_ASSERT_TRUE(air.telemetryOf(2)); // the pilot sees that one now
+    // The first one is heard again, but the second one keeps the telemetry until it goes off
+    air.e[1].heard = true;
+    air.wait(20);
+    TEST_ASSERT_TRUE(air.telemetryOf(2));
+    air.e[1].sent = 0;
+    air.wait(5);
+    TEST_ASSERT_EQUAL(0,air.e[1].sent); // it doesn't disturb
+    air.off(2);
+    air.wait(10);
+    TEST_ASSERT_TRUE(air.telemetryOf(1));
+    TEST_ASSERT_LESS_THAN(4,air.e[1].longest);
+}
+// Six seconds without telemetry, so a short fade doesn't pass it on
+void test_telemetry_stays_with_the_first_during_a_fade() {
+    Air air(2); air.until(5); air.wait(12);
+    const int owner = air.telemetryOf(1) ? 1 : 2;
+    TEST_ASSERT_TRUE(air.telemetryOf(owner));
+    air.e[owner].heard = false; air.wait(5); TEST_ASSERT_TRUE(air.telemetryOf(owner));
+    air.e[owner].heard = true; air.wait(2); TEST_ASSERT_TRUE(air.telemetryOf(owner));
+    air.e[owner].heard = false; air.wait(10); TEST_ASSERT_TRUE(air.telemetryOf(3 - owner));
+}
+// Any RX may restart at any time, also the one in the air while another one has the telemetry.
+void test_restarts_with_two_receivers() {
+    for (int owner = 1; owner < 3; ++owner) for (int restarts = 1; restarts < 3; ++restarts) {
+        Air air; air.until(3); air.on(2); air.until(5); air.wait(5);
+        if (owner == 2) { air.e[1].heard = false; air.wait(10); air.e[1].heard = true; }
+        TEST_ASSERT_TRUE(air.telemetryOf(owner));
+        uint8_t up[16]; memcpy(up,air.e[0].up,16);
+        air.fresh();
+        air.off(restarts); air.wait(.3); air.on(restarts);
+        TEST_ASSERT_LESS_THAN(3,air.until(10));
+        TEST_ASSERT_LESS_THAN(4,air.e[3 - restarts].longest); // the other one doesn't notice
+        TEST_ASSERT_EQUAL_MEMORY(up,air.e[0].up,16);
+        air.wait(10);
+        TEST_ASSERT_TRUE(air.telemetryOf(1) || air.telemetryOf(2));
+    }
+}
+// A restart of the TX makes a new key, and every RX gets it. Also the one in the air when the TX hears hardly anything
+// from it, and the other one is faster: after its start the TX listens in many slots that the other one leaves free.
+void test_tx_restart_with_two_receivers() {
+    for (int weak = 0; weak < 2; ++weak) {
+        double sum = 0;
+        for (int n = 0; n < 20; ++n) {
+            Air air; air.seed = n + 1; air.until(5); air.on(2); air.until(5); air.wait(5 + n * .05);
+            uint8_t up[16]; memcpy(up,air.e[0].up,16);
+            air.off(0); air.wait(1); air.on(0);
+            air.e[1].weak = weak ? .9 : 0;
+            const double seconds = air.until(20);
+            TEST_ASSERT_LESS_THAN(weak ? 9 : 3,seconds);
+            sum += seconds;
+            TEST_ASSERT_NOT_EQUAL(0,memcmp(up,air.e[0].up,16));
+            TEST_ASSERT_EQUAL_MEMORY(air.e[1].up,air.e[2].up,16);
+        }
+        TEST_ASSERT_LESS_THAN(weak ? 90 : 30,sum); // 4.5 and 1.5 s on average
+    }
+}
+// The TX restarts while the RX in the air can't be reached for over a minute. The other one says that it isn't the only
+// one, so the TX goes on to help: full power, frequent SYNCs, free slots. Not for an RX that has never met another one.
+void test_tx_restart_with_a_receiver_out_of_reach() {
+    for (int others = 0; others < 2; ++others) {
+        Air air; air.until(3); air.wait(5);
+        if (others) { air.on(2); air.until(5); air.wait(5); air.e[1].hears = air.e[1].heard = false; }
+        air.off(0); air.wait(1); air.on(0);
+        air.wait(90);
+        TEST_ASSERT_TRUE(air.sticks(1 + others));
+        TEST_ASSERT_TRUE(air.telemetryOf(1 + others));
+        TEST_ASSERT_EQUAL(others,air.e[0].link->several());
+        TEST_ASSERT_EQUAL(others,air.e[0].link->company());
+        air.e[1].hears = air.e[1].heard = true;
+        TEST_ASSERT_LESS_THAN(3,air.until(10));
+    }
+}
+// These slots cost sticks. So there are none if the only RX says that it had keys and has met no other one: a restart
+// of the TX in flight. After a start of both ends it lasts 30 s.
+void test_free_slots_after_a_start() {
+    Air air; air.until(3);
+    TEST_ASSERT_TRUE(air.e[0].link->fresh());
+    TEST_ASSERT_FALSE(air.e[0].link->several());
+    TEST_ASSERT_FALSE(air.e[0].link->busy()); // that would be 1:2, and half of the sticks
+    air.wait(1); air.fresh(); air.wait(20);
+    TEST_ASSERT_UINT_WITHIN(5,250,air.e[1].sent); // it uses every other telemetry slot of 1:8
+    TEST_ASSERT_GREATER_THAN(3420,air.rc); // of 4000 slots, 3500 are for the TX
+    air.wait(10);
+    TEST_ASSERT_FALSE(air.e[0].link->fresh());
+    air.fresh(); air.wait(10);
+    TEST_ASSERT_GREATER_THAN(1900,air.rc); // of 2000
+    air.off(0); air.wait(1); air.on(0);
+    air.until(5);
+    TEST_ASSERT_FALSE(air.e[0].link->fresh());
+    TEST_ASSERT_TRUE(air.telemetryOf(1));
+    // It has met another one now
+    air.on(2); air.until(5); air.wait(5); air.off(2); air.wait(20);
+    air.off(0); air.wait(1); air.on(0);
+    air.until(5);
+    TEST_ASSERT_TRUE(air.e[0].link->fresh());
+    air.wait(31);
+    TEST_ASSERT_FALSE(air.e[0].link->fresh());
+    TEST_ASSERT_TRUE(air.e[0].link->several());
+}
+// The only RX restarts: there can be a new key at once, with the short CONFIRM. Never if another one has the old key.
+void test_new_key_only_for_the_only_receiver() {
+    Air air; air.until(3); air.wait(12);
+    uint8_t up[16]; memcpy(up,air.e[0].up,16);
+    air.off(1); air.on(1); air.until(3);
+    TEST_ASSERT_NOT_EQUAL(0,memcmp(up,air.e[0].up,16));
+    air.on(2); air.until(3); air.wait(5);
+    memcpy(up,air.e[0].up,16);
+    air.off(2); air.wait(60); // the TX can't know whether it is off or only not heard
+    air.off(1); air.on(1); air.until(3);
+    TEST_ASSERT_EQUAL_MEMORY(up,air.e[0].up,16);
+}
+// The slot after a SYNC is for RXs without keys, and if there was no SYNC for a second, the one after an envelope.
+void test_free_slot_after_sync_and_envelope() {
+    Pair p; p.connect(); p.wait(31000);
+    uint8_t f[6];
+    for (int k = 0; k < 2; ++k) {
+        MurmurLink &link = k ? *p.rx : *p.tx;
+        TEST_ASSERT_TRUE(link.useSlot(0));
+        link.sync();
+        TEST_ASSERT_FALSE(link.useSlot(0));
+        TEST_ASSERT_TRUE(link.useSlot(0));
+    }
+    for (unsigned i=0; !p.tx->takeFrame(f); ++i, p.time += 10) { TEST_ASSERT_LESS_THAN(102,i); p.tx->poll(p.time); p.rx->poll(p.time); }
+    TEST_ASSERT_EQUAL(15,f[0]); // an envelope
+    p.rx->receive(f);
+    TEST_ASSERT_FALSE(p.tx->useSlot(0)); TEST_ASSERT_FALSE(p.rx->useSlot(0));
+    TEST_ASSERT_TRUE(p.tx->useSlot(0)); TEST_ASSERT_TRUE(p.rx->useSlot(0));
+    p.rx->poll(p.time); p.rx->receive(f); // another one at once changes nothing
+    TEST_ASSERT_TRUE(p.rx->useSlot(0));
+}
+// As soon as more than one RX has the key, every other telemetry slot is free, and there are more of them. So an RX that
+// restarts finds enough slots to ask in, and the one with the telemetry has at least as many as before.
+void test_every_other_slot_is_free_with_several_receivers() {
+    Air air; air.until(3); air.wait(70); // the first minute after an exchange has more SYNCs, and free slots after them
+    air.fresh(); air.wait(20);
+    TEST_ASSERT_FALSE(air.e[0].link->several());
+    air.on(2); air.until(3); air.wait(5);
+    TEST_ASSERT_TRUE(air.e[0].link->several());
+    TEST_ASSERT_TRUE(air.telemetryOf(1));
+    for (int silent = 0; silent < 2; ++silent) {
+        for (int k = 0; k < 2; ++k) for (unsigned slot = 0; slot < 8; ++slot) TEST_ASSERT_EQUAL(!(slot & 1),air.e[k].link->useSlot(slot));
+        for (unsigned slot = 0; slot < 8; ++slot) TEST_ASSERT_FALSE(air.e[2].link->useSlot(slot));
+        air.fresh(); air.wait(20);
+        TEST_ASSERT_UINT_WITHIN(3,125,air.e[1].sent); // of 250 slots, 1:32
+        TEST_ASSERT_UINT_WITHIN(3,125,air.e[1].telemetry);
+        TEST_ASSERT_EQUAL(0,air.e[2].sent);
+        air.off(2); air.wait(20); // the TX can't know whether it is off, so nothing changes
+        if (!silent) { air.on(2); air.until(3); air.wait(5); }
+    }
+    // After a restart of the TX the first one tells it that there may be another one, until it restarts as well
+    air.off(0); air.on(0); air.until(5); air.wait(31);
+    TEST_ASSERT_TRUE(air.e[0].link->several());
+    TEST_ASSERT_FALSE(air.e[1].link->useSlot(1));
+    air.off(0); air.off(1); air.on(0); air.on(1); air.until(5); air.wait(31);
+    TEST_ASSERT_FALSE(air.e[0].link->several());
+    for (int k = 0; k < 2; ++k) { air.e[k].link->useSlot(1); TEST_ASSERT_TRUE(air.e[k].link->useSlot(1)); }
+}
+// The TX calls an RX that is gone. Without an answer the call ends after 2 s, so that the sticks get all slots.
+void test_call_without_an_answer_ends() {
+    Air air; air.until(3); air.wait(31);
+    air.on(2);
+    for (unsigned i=0; !air.e[0].link->busy(); ++i) { TEST_ASSERT_LESS_THAN(1000,i); air.step(); }
+    air.off(2);
+    air.fresh(); air.wait(3);
+    TEST_ASSERT_LESS_THAN(4,air.e[1].longest);
+    TEST_ASSERT_FALSE(air.e[0].link->busy());
+    air.fresh(); air.wait(20);
+    TEST_ASSERT_LESS_THAN(20,air.fragments);
+    TEST_ASSERT_GREATER_THAN(3850,air.rc); // of 4000
+}
+// One TX (0) and two RXs. Frames go by hand from one to the other.
+struct Table {
+    Random random[3];
+    std::unique_ptr<MurmurLink> link[3];
+    uint32_t time = 0;
+    explicit Table(uint32_t seed = 0) : random{Random(seed + 1),Random(seed + 20),Random(seed + 300)} {
+        for (int k=0; k<3; ++k) link[k].reset(new MurmurLink(!k,master,randomBytes,&random[k],[](const uint8_t *, const uint8_t *, uint32_t) {},[] {},k * 0x1001));
+        poll();
+    }
+    void poll(uint32_t ms = 0) { time += ms; for (auto &x : link) x->poll(time); }
+    bool sends(int k) { uint8_t f[6]; return link[k]->takeFrame(f); }
+    void pass(int from, int to, unsigned frames = 20) {
+        for (unsigned i=0; frames; ++i) {
+            uint8_t f[6];
+            TEST_ASSERT_LESS_THAN(200,i);
+            if (link[from]->takeFrame(f)) { link[to]->receive(f); --frames; }
+            poll();
+        }
+    }
+};
+// Both RXs answer a call for any RX, and the TX takes the first answer. The other RX makes room for that exchange: its
+// answer ends, and it asks only in every fourth of the two slots after a fragment.
+void test_receiver_that_is_not_called_makes_room() {
+    Table t; t.pass(0,1); t.pass(0,2);
+    TEST_ASSERT_TRUE(t.sends(1));
+    t.pass(2,0); t.pass(0,1,8); // CONFIRM
+    TEST_ASSERT_FALSE(t.sends(1));
+    unsigned used = 0;
+    for (int i=0; i<40; ++i) { t.pass(0,1,1); for (int k=0; k<2; ++k) used += t.link[1]->useSlot(1); }
+    TEST_ASSERT_EQUAL(20,used);
+}
+// An RX answers for 5 s, and longer if it hears that the TX is still at it.
+void test_answer_goes_on_while_the_tx_is_there() {
+    for (int there = 0; there < 2; ++there) {
+        Table t; t.pass(0,1); t.pass(1,0);
+        uint8_t confirm[2][6];
+        for (int k=0; k<2; ++k) TEST_ASSERT_TRUE(t.link[0]->takeFrame(confirm[k]));
+        for (int half = 0; half < 2; ++half) {
+            for (int k=0; k<9; ++k) { t.poll(500); if (there) t.link[1]->receive(confirm[k & 1]); t.poll(); }
+            TEST_ASSERT_EQUAL(there || !half,t.sends(1));
+        }
+    }
+}
+// While its READY goes out, the TX can't know its telemetry key yet. So an envelope for another one means nothing.
+void test_envelope_before_ready_means_nothing() {
+    Table t; t.pass(0,1); t.pass(1,0); t.pass(0,1,8);
+    TEST_ASSERT_TRUE(t.link[1]->ready());
+    const uint8_t silent[6] = {15,1,2,0xC0};
+    t.link[1]->receive(silent); t.poll();
+    TEST_ASSERT_TRUE(t.link[1]->sendsData());
+    for (int k=0; k<4; ++k) t.link[1]->authenticated();
+    TEST_ASSERT_FALSE(t.sends(1)); // the READY has ended
+    t.link[1]->receive(silent); t.poll();
+    TEST_ASSERT_FALSE(t.link[1]->sendsData()); // now it asks
+}
+// After a second without a packet the TX may have a new key, so the RX asks. One good packet ends that.
+void test_good_packet_ends_the_asking() {
+    Pair p; p.connect(); p.wait(12000);
+    p.rx->poll(p.time); p.time += 1100; p.rx->sync(); p.rx->poll(p.time);
+    TEST_ASSERT_FALSE(p.rx->sendsData());
+    p.rx->authenticated();
+    TEST_ASSERT_TRUE(p.rx->sendsData());
+}
+// For a minute after an exchange the TX helps other RXs to get in: it can't know whether there are any.
+void test_company_for_a_minute() {
+    Pair p; p.connect(); p.wait(50000);
+    TEST_ASSERT_TRUE(p.tx->company());
+    TEST_ASSERT_FALSE(p.tx->several());
+    p.wait(12000);
+    TEST_ASSERT_FALSE(p.tx->company());
+}
+// Random troubles with three RXs. Two seconds after the last one all of them have the sticks.
+void test_random_troubles_with_three_receivers() {
+    for (unsigned n = 1; n <= 300; ++n) {
+        Air air; air.seed = n * 7919; air.until(5);
+        const auto pick = [&air](unsigned k) { air.chance(0); return (air.seed >> 10) % k; };
+        for (unsigned i = 0, m = 2 + pick(6); i < m; ++i) {
+            const int k = pick(4); const double seconds = pick(100) * pick(100) * .0005; // up to 5
+            air.loss = pick(2) ? .3 : 0;
+            if (pick(2)) { air.off(k); air.wait(seconds); if (k < 2 || pick(3)) air.on(k); }
+            else if (k) { (pick(2) ? air.e[k].heard : air.e[k].hears) = false; air.wait(seconds * 2); air.e[k].heard = air.e[k].hears = true; }
+            air.wait(pick(20) * .1);
+        }
+        air.loss = 0;
+        TEST_ASSERT_LESS_THAN(4,air.until(20));
+        air.wait(12);
+        TEST_ASSERT_TRUE(air.telemetryOf(1) || (air.e[2].link && air.telemetryOf(2)) || (air.e[3].link && air.telemetryOf(3)));
+    }
+}
+
 #if defined(MURMUR_SESSION_STANDALONE)
 extern "C" void setUp() {}
 extern "C" void tearDown() {}
@@ -634,15 +995,14 @@ int main() {
     RUN_TEST(test_rx_reboot_rekeys_within_seconds);
     RUN_TEST(test_idle_envelopes_ignored_while_downlink_authenticates);
     RUN_TEST(test_forged_idle_envelopes_cannot_drop_keys);
-    RUN_TEST(test_late_reply_after_cancelled_probe_keeps_rc);
-    RUN_TEST(test_rebooted_rx_answering_cancelled_probe_rekeys);
+    RUN_TEST(test_late_reply_keeps_rc);
+    RUN_TEST(test_rebooted_rx_answering_old_call_rekeys);
     RUN_TEST(test_rx_reboot_during_handshake_restarts_at_once);
-    RUN_TEST(test_unanswered_confirm_ends_with_good_downlink);
-    RUN_TEST(test_late_confirm_of_dropped_exchange_rekeys);
+    RUN_TEST(test_unanswered_confirm_ends);
+    RUN_TEST(test_late_confirm_of_dropped_exchange_brings_telemetry_back);
     RUN_TEST(test_rx_answering_old_hello_after_reboot_still_rekeys);
     RUN_TEST(test_rx_in_another_exchange_after_confirm_restarts_at_once);
     RUN_TEST(test_ready_repeats_without_downlink_do_not_probe);
-    RUN_TEST(test_stray_reply_is_forgotten_after_good_downlink);
     RUN_TEST(test_forged_idle_between_live_frames_does_not_restart);
     RUN_TEST(test_foreign_messages_between_live_frames_do_not_restart);
     RUN_TEST(test_overflow_and_malformed_frames_are_bounded);
@@ -651,8 +1011,26 @@ int main() {
     RUN_TEST(test_fragments_do_not_count_as_authenticated_data);
     RUN_TEST(test_periodic_frame_loss_does_not_starve_same_fragment);
     RUN_TEST(test_stray_message_after_confirm_does_not_restart_probe);
+    RUN_TEST(test_telemetry_comes_back_after_ready_was_lost);
     RUN_TEST(test_stray_message_is_forgotten_once_the_exchange_completes);
     RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
     RUN_TEST(test_message_shows_that_the_peer_is_there);
+    RUN_TEST(test_every_other_slot_is_free_with_several_receivers);
+    RUN_TEST(test_second_receiver_takes_nothing_from_the_first);
+    RUN_TEST(test_unheard_receiver_keeps_the_sticks);
+    RUN_TEST(test_telemetry_stays_with_the_first_during_a_fade);
+    RUN_TEST(test_restarts_with_two_receivers);
+    RUN_TEST(test_tx_restart_with_two_receivers);
+    RUN_TEST(test_tx_restart_with_a_receiver_out_of_reach);
+    RUN_TEST(test_free_slots_after_a_start);
+    RUN_TEST(test_new_key_only_for_the_only_receiver);
+    RUN_TEST(test_free_slot_after_sync_and_envelope);
+    RUN_TEST(test_call_without_an_answer_ends);
+    RUN_TEST(test_receiver_that_is_not_called_makes_room);
+    RUN_TEST(test_answer_goes_on_while_the_tx_is_there);
+    RUN_TEST(test_envelope_before_ready_means_nothing);
+    RUN_TEST(test_good_packet_ends_the_asking);
+    RUN_TEST(test_company_for_a_minute);
+    RUN_TEST(test_random_troubles_with_three_receivers);
     return UNITY_END();
 }

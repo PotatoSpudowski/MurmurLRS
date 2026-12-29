@@ -30,6 +30,10 @@ extern void MurmurTrackNonce();
 extern void MurmurResetCounter();
 extern void MurmurResyncCounter(uint32_t) __attribute__((weak)); // absent in older firmware
 extern bool MurmurSessionChanged() __attribute__((weak)); // absent in older firmware
+extern bool MurmurNeedsTelemetry() __attribute__((weak)); // these four are absent in older firmware
+extern bool MurmurSeveralReceivers() __attribute__((weak));
+extern bool MurmurHasJustStarted() __attribute__((weak));
+extern bool MurmurCompany() __attribute__((weak));
 extern void MurmurSyncNonce();
 extern bool MurmurNonceAligned() __attribute__((weak)); // absent in older firmware
 extern bool MurmurOutOfStep() __attribute__((weak)); // absent in older firmware
@@ -50,11 +54,13 @@ bool have_alt;
 EpStatus st;
 uint32_t now_ms, lost_ms;
 uint8_t tlm_denom = 1;            // ExpressLRS_currTlmDenom
+uint8_t usual_denom;              // usualTlmDenom, 0 with older firmware
 connectionState_e state = disconnected;
 uint8_t fhss_index;               // FHSSgetCurrIndex()
 uint16_t fhss_seq_len;            // 256 with 4 or 8 channels
 uint64_t rng_state, rng_boot;
 bool last_ready;
+bool slot_is_free;                // a telemetry slot that this receiver leaves to another one
 bool saving;                      // in config.Commit(): main loop blocked, radio idle
 uint32_t save_since;
 uint8_t saved_rate;               // config.GetRate() or GetRateInitialIdx(): in flash, so it survives a reboot
@@ -174,6 +180,15 @@ bool session_ready()
 #endif
 }
 
+// Whether an exchange of the keys needs telemetry at 1:2
+bool needs_telemetry()
+{
+#if defined(MURMUR_ENCRYPT)
+    if (MurmurNeedsTelemetry) return MurmurNeedsTelemetry();
+#endif
+    return !session_ready();
+}
+
 void track_session()
 {
     const bool ready = session_ready();
@@ -242,13 +257,22 @@ uint8_t update_tlm_ratio()
 {
     uint8_t ratio = cfg.tlm_configured;
     if (ratio == TLM_RATIO_STD || ratio == TLM_RATIO_DISARMED) ratio = cfg.tlm_default;
+    bool faster = false; // than before, without the extra slots
 #if defined(MURMUR_ENCRYPT)
-    if (!MurmurSessionReady()) ratio = TLM_RATIO_1_2;
-    else if (ratio == TLM_RATIO_NO_TLM || (uint32_t)ratio_value(ratio) * cfg.interval_us > 500000)
+    if (ratio == TLM_RATIO_NO_TLM || (uint32_t)ratio_value(ratio) * cfg.interval_us > 500000)
         ratio = TLM_RATIO_1_16;
+    if (MurmurHasJustStarted) {
+        faster = usual_denom > ratio_value(ratio);
+        usual_denom = ratio_value(ratio);
+        const bool silent = sync_last_sent - last_tlm_ms > 2U * usual_denom * cfg.interval_us / 1000U;
+        if (MurmurSeveralReceivers() || MurmurHasJustStarted()) ratio = std::max<uint8_t>(MurmurHasJustStarted() ? TLM_RATIO_1_8 : TLM_RATIO_1_16, std::min<uint8_t>(ratio + 1, TLM_RATIO_1_2));
+        else if (ratio < TLM_RATIO_1_16 && silent) ++ratio;
+    }
+    if (needs_telemetry()) ratio = TLM_RATIO_1_2;
 #endif
     const uint8_t denom = ratio_value(ratio);
-    if (state == connected && tlm_denom > denom) last_tlm_ms = sync_last_sent;
+    if (!usual_denom) faster = tlm_denom > denom;
+    if (state == connected && faster) last_tlm_ms = sync_last_sent;
     tlm_denom = denom;
     return ratio;
 }
@@ -256,7 +280,7 @@ uint8_t update_tlm_ratio()
 // tx_main.cpp UpdateConnectDisconnectStatus()
 void update_connection()
 {
-    const uint32_t timeout = std::max<uint32_t>(512U, (uint32_t)tlm_denom * cfg.interval_us / (1000U / 5)) + 2U;
+    const uint32_t timeout = std::max<uint32_t>(512U, (uint32_t)std::max(tlm_denom, usual_denom) * cfg.interval_us / (1000U / 5)) + 2U;
     if (last_tlm_ms && now_ms - last_tlm_ms <= timeout) state = connected;
     else if (state == connected) state = disconnected;
 }
@@ -322,6 +346,9 @@ int send_rc(uint8_t *buf)
     uint32_t interval = state == connected ? cfg.sync_connected_ms : cfg.sync_disconnected_ms;
 #if defined(SIM_TX_SYNC_OVERDUE)
     if (now_ms - last_tlm_ms > (uint32_t)tlm_denom * cfg.interval_us * SIM_TX_SYNC_OVERDUE) interval = cfg.sync_disconnected_ms;
+#endif
+#if defined(MURMUR_ENCRYPT)
+    if (MurmurCompany && MurmurCompany()) interval = cfg.sync_disconnected_ms;
 #endif
     const uint8_t nonce_hop = OtaNonce % cfg.hop_interval;
     // syncSpamCounter, or syncSpamCounterAfterRateChange on the sync channel.
@@ -504,6 +531,10 @@ bool rx_receive(OTA_Packet_s *pkt)
 int send_tlm(uint8_t *buf)
 {
     if (state == disconnected || tlm_denom == 1 || OtaNonce % tlm_denom != 0) return 0;
+#if defined(SIM_RX_ID)
+    slot_is_free = !MurmurUseTelemetrySlot(tlm_denom);
+    if (slot_is_free) return 0;
+#endif
     WORD_ALIGNED_ATTR OTA_Packet_s pkt = {};
     bool gemini = false;
 #if defined(MURMUR_ENCRYPT)
@@ -639,6 +670,7 @@ void boot(uint32_t t)
     fhss_seq_len = (256 / cfg.fhss_channels) * cfg.fhss_channels;
     fhss_index = 0;
     tlm_denom = 1;
+    usual_denom = 0;
     state = disconnected;
     last_ready = false;
     gemini_pending = false;
@@ -671,7 +703,12 @@ void boot(uint32_t t)
     lq_reset();
 #endif
 #if defined(MURMUR_ENCRYPT)
+#if defined(SIM_RX_ID)
+    // The seed stands in for the chip's address
+    MurmurInit(cfg.is_tx, rng, nullptr, MurmurReceiverId(&cfg.seed, sizeof(cfg.seed)));
+#else
     MurmurInit(cfg.is_tx, rng, nullptr);
+#endif
 #endif
 }
 
@@ -688,6 +725,7 @@ void api_slot(uint32_t t)
     tx_listening = tlm_denom != 1 && OtaNonce % tlm_denom == 0;
 #else
     if (timer_running) nonce_advance(); // HWtimerCallbackTock()
+    slot_is_free = false;
     if (saving && timer_running) { // murmurSaveTentative() goes on at the next hop after the save
         if (t - save_since > cfg.save_ms && OtaNonce % cfg.hop_interval == 0) saving = false;
         return;
@@ -741,6 +779,7 @@ bool process(const uint8_t *buf)
 #if defined(SIM_TX)
     return tx_listening && tx_receive(&pkt);
 #else
+    if (slot_is_free) return false; // the telemetry of another receiver
     heard = true;
     return rx_receive(&pkt);
 #endif
@@ -775,7 +814,10 @@ void api_loop(uint32_t t)
         if (heard == MurmurLink::Message)
 #endif
             last_sync_ms = t;
-        if (!MurmurSessionReady()) tlm_denom = 2;
+#if defined(SIM_RX_ID)
+        if (heard >= MurmurLink::Fragment)
+#endif
+            if (needs_telemetry()) tlm_denom = 2;
     }
 #elif defined(MURMUR_ENCRYPT)
     MurmurPoll(t);

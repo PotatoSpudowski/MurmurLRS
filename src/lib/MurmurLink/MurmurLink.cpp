@@ -8,10 +8,10 @@ portMUX_TYPE murmurMux = portMUX_INITIALIZER_UNLOCKED;
 #endif
 
 MurmurLink::MurmurLink(bool tx, const uint8_t key[16], MurmurSession::Random random,
-                     void *context, Install install, Invalidate invalidate)
-    : session_(tx, key, random, context), install_(install), invalidate_(invalidate), tx_(tx) {}
+                     void *context, Install install, Invalidate invalidate, uint32_t receiver)
+    : session_(tx, key, random, context, receiver), install_(install), invalidate_(invalidate), tx_(tx) {}
 
-void MurmurLink::publish(const uint8_t message[50])
+void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
 {
     uint8_t wire[50];
     const uint8_t fragments = MurmurSessionFrames::pack(message, wire);
@@ -25,12 +25,9 @@ void MurmurLink::publish(const uint8_t message[50])
         // Start a whole pass, at the next pass's first fragment: quick changes between
         // messages still cover every fragment instead of always restarting at 0.
         const uint8_t pass = (cursor_ + fragments_ - 1) / fragments_;
-        fragments_ = fragments;
         cursor_ = (pass % fragments) * fragments;
-        idle_ = 0; // count idle envelopes per message
-        idleRun_ = 0;
-        stray_ = false;
-        strayMessages_ = 0;
+        fragments_ = pass_ = fragments;
+        idleRun_ = strays_ = 0;
     }
     output_ = true;
 }
@@ -38,13 +35,44 @@ void MurmurLink::publish(const uint8_t message[50])
 void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
 {
     MurmurLock lock;
-    // A peer without keys fills its slots with idle envelopes (index 15).
-    if ((frame[0] & 15) == 15) {
-        if (idle_ < 255) ++idle_;
-        if (idleRun_ < 255) ++idleRun_;
+    const uint8_t index = frame[0] & 15;
+    if (index == 15) {
+        const uint32_t id = frame[1] | frame[2] << 8 | static_cast<uint32_t>(frame[3] & ~(kFromTx | kSilent)) << 16;
+        if (tx_) {
+            if (frame[3] & kFromTx) return;
+            // An RX without good keys fills its slots with these
+            asks_ = true;
+            asker_ = id;
+            if (!callee_ || asker_ == callee_) {
+                heard_ = true;
+                if (idleRun_ < 255) ++idleRun_;
+            }
+        } else if (frame[3] & kFromTx) {
+            heard_ = told_ = true;
+            if (freeIsDue()) free_ = true;
+            if (ready_ && !output_) { // not while the TX may still wait for our READY
+                asking_ = id != mine_ && (frame[3] & kSilent);
+                quiet_ = id != mine_ && !asking_;
+            }
+        }
+        return;
     }
-    if ((frame[0] & 15) >= 10) return;
-    idleRun_ = 0;
+    if (index >= 10) return;
+    run_ = 0;
+    const bool stranger = frame[0] >> 4 == stranger_;
+    if (!tx_) {
+        heard_ = true;
+        // The TX talks to another RX: that one needs the next slots
+        if (stranger || (healthy_ && !output_ && !asks())) hush_ = 2;
+    } else {
+        if (!stranger) {
+            idleRun_ = 0;
+            heard_ = true;
+        }
+        // Nobody is being called, so some RX still answers an earlier call. The last RX may repeat its READY (4),
+        // but that has no such fragment.
+        if (!output_ && (!stranger || index >= MurmurSessionFrames::fragments(4))) { asks_ = true; asker_ = 0; }
+    }
     if (count_ == 8) return; // Drop whole frames on overflow; sender cycles them.
     memcpy(incoming_[(head_ + count_) % 8], frame, 6);
     ++count_;
@@ -53,11 +81,26 @@ void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
 bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6])
 {
     MurmurLock lock;
+    if (tell_) {
+        --tell_;
+        if (freeIsDue()) free_ = true;
+        memset(frame, 0, 6);
+        frame[0] = 15;
+        frame[1] = mine_;
+        frame[2] = mine_ >> 8;
+        frame[3] = kFromTx | (silent_ ? kSilent : 0) | mine_ >> 16;
+        return true;
+    }
+    if (!output_) return false;
     // While carrying valid traffic, a replayed HELLO must not monopolize TLM.
-    if (!output_ || (healthy_ && outgoing_[1] == 2 && (++sparse_ & 15))) return false;
-    // While probing, HELLO takes every other uplink slot so RC keeps flowing on the
-    // current keys. The TLM 1:2 boost also halves uplink, so RC gets about a quarter.
-    if (probing_ && outgoing_[1] == 1 && (++sparse_ & 1)) return false;
+    if (!tx_ && outgoing_[1] == 2 && healthy_ && !asks() && (++sparse_ & 15)) return false;
+    // RC goes on for the RXs that have its key, in every other slot. If only the RX that our CONFIRM is for
+    // can have it, the first pass takes all slots and the next ones three of four: it may have got it.
+    if (tx_ && shared_) {
+        const bool alone = !others_ && confirms();
+        if (!(alone && pass_) && !(++sparse_ & (alone ? 3 : 1))) return false;
+    }
+    if (pass_) --pass_;
     // Rotate the first fragment on each pass. A periodic RF loss or slow main
     // loop must not discard the same fragment forever on every retransmission.
     const uint8_t index = (cursor_ % fragments_ + cursor_ / fragments_) % fragments_;
@@ -72,23 +115,37 @@ void ICACHE_RAM_ATTR MurmurLink::authenticated()
     MurmurLock lock;
     goodData_ = true;
     haveData_ = true;
-    idle_ = 0;
-    stray_ = false;
-    // Valid uplink proves TX received READY. Stop repeating READY only then.
-    // It also means the TX still uses our keys, so a REPLY to a probe is not needed.
-    if (!tx_ && output_ && (outgoing_[1] == 4 || outgoing_[1] == 2)) output_ = false;
+    if (tx_) return;
+    wrongKeys_ = false;
+    if (!output_) return;
+    // Our keys are good, so a REPLY is not needed
+    if (outgoing_[1] == 2 && !asking_) output_ = false;
+    // The TX sends nothing but packets any more, so it has our READY
+    if (outgoing_[1] == 4 && ++run_ >= kReadyRun) output_ = false;
 }
 
 bool ICACHE_RAM_ATTR MurmurLink::ready() const
 {
     MurmurLock lock;
-    return ready_ && !probing_;
+    return ready_ && !(tx_ && output_);
+}
+
+bool ICACHE_RAM_ATTR MurmurLink::busy() const
+{
+    MurmurLock lock;
+    return output_ || (tx_ ? !ready_ : asks());
 }
 
 bool ICACHE_RAM_ATTR MurmurLink::hasAuthenticatedData() const
 {
     MurmurLock lock;
     return ready_ && haveData_;
+}
+
+bool ICACHE_RAM_ATTR MurmurLink::sendsData() const
+{
+    MurmurLock lock;
+    return tx_ ? shared_ : !asks();
 }
 
 void ICACHE_RAM_ATTR MurmurLink::requestRestart()
@@ -98,57 +155,139 @@ void ICACHE_RAM_ATTR MurmurLink::requestRestart()
     ready_ = false;
 }
 
-MurmurLink::Heard MurmurLink::poll(uint32_t now)
+bool ICACHE_RAM_ATTR MurmurLink::company() const
 {
-    bool restart, ready, probing, lost, stray;
-    uint8_t idle;
+    MurmurLock lock;
+    return tx_ && shared_ && (others_ || recent_);
+}
+
+bool ICACHE_RAM_ATTR MurmurLink::several() const
+{
+    MurmurLock lock;
+    return tx_ && others_;
+}
+
+bool ICACHE_RAM_ATTR MurmurLink::fresh() const
+{
+    MurmurLock lock;
+    return tx_ && sharing_;
+}
+
+void ICACHE_RAM_ATTR MurmurLink::idleFrame(uint8_t frame[6]) const
+{
+    memset(frame, 0, 6);
+    frame[0] = 15;
+    frame[1] = session_.receiver() & 0xFF;
+    frame[2] = session_.receiver() >> 8;
+    frame[3] = tx_ ? kFromTx : 0;
+}
+
+void ICACHE_RAM_ATTR MurmurLink::sync()
+{
+    MurmurLock lock;
+    if (!tx_) heard_ = true;
+    free_ = true;
+}
+
+bool ICACHE_RAM_ATTR MurmurLink::useSlot(uint8_t slot)
+{
+    MurmurLock lock;
+    const bool free = others_ || sharing_ ? slot & 1 : free_;
+    free_ = false;
+    if (free) wasFree_ = true;
+    if (tx_) return !free;
+    if (hush_) {
+        --hush_;
+        // Without keys, ask in every fourth of these slots: that message may be from before our restart
+        if (!output_ && (!asks() || (++sparse_ & 3))) return false;
+    }
+    return output_ || asks() || !(quiet_ || free);
+}
+
+// Under the lock
+void MurmurLink::pollTx(uint32_t now)
+{
+    healthy_ = ready_ && now - lastGood_ < 1000;
+    silent_ = !ready_ || now - lastGood_ >= kKeepTelemetry;
+    if (heard_) { lastHeard_ = now; heard_ = false; }
+    recent_ = now - lastDone_ < kRecent;
+    if (now - pausedAt_ >= kPause) paused_ = false;
+    const bool silence = now - lastHeard_ >= kCallTimeout; // the RX that we call doesn't answer
+    if (output_ && ready_) {
+        // The RX that has our telemetry key is back, or nobody answers, or the exchange doesn't get on
+        const bool back = callee_ == (uint16_t)owner_ && (int32_t)(lastGood_ - lastStart_) > 0 && outgoing_[1] == 1 && !asks_;
+        if (back || silence || now - lastStart_ >= kRetry) {
+            output_ = asks_ = false;
+            paused_ = !back;
+            pausedAt_ = now;
+        }
+    } else if (output_ && silence && asks_ && callee_ && asker_ != callee_)
+        output_ = false; // but another one is there: poll() calls any RX again
+    // Not during an exchange, except when we have no telemetry key: then the RX may have finished it without us
+    if (shared_ && (others_ || silent_ || (recent_ && freeIsDue())) && (!output_ || !ready_) && now - lastTold_ >= 1000) {
+        lastTold_ = now;
+        tell_ = 1;
+    }
+}
+
+// Under the lock
+void MurmurLink::pollRx(uint32_t now)
+{
+    healthy_ = ready_ && now - lastGood_ < 250;
+    if (heard_ && ready_ && now - lastGood_ >= 1000) wrongKeys_ = true;
+    heard_ = false;
+    if (output_ && now - lastHeard_ >= 5000) output_ = false;
+}
+
+void MurmurLink::call(uint32_t now, uint16_t to, bool renew)
+{
     {
         MurmurLock lock;
+        output_ = asks_ = false;
+        callee_ = to;
+        stranger_ = 16;
+        if (renew) { ready_ = shared_ = others_ = offered_ = sharing_ = false; mine_ = 0; invalidate_(); }
+    }
+    uint8_t out[MurmurSession::MessageSize];
+    noEntropy_ = !(session_.start(out, to) & MurmurSession::Send);
+    started_ = true;
+    lastStart_ = lastHeard_ = now;
+    if (!noEntropy_) publish(out);
+}
+
+MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
+{
+    bool restart, ready, busy, lost, asks, paused, told;
+    uint16_t asker;
+    {
+        MurmurLock lock;
+        now_ = now;
+        if (now - sharedAt_ >= kShare) sharing_ = false;
         if (goodData_) { lastGood_ = now; goodData_ = false; }
+        if (wasFree_) { lastFree_ = now; wasFree_ = false; }
+        if (tx_) pollTx(now);
+        else pollRx(now);
         restart = restart_;
         restart_ = false;
+        told = told_;
+        told_ = false;
         ready = ready_;
-        idle = idle_;
-        stray = stray_;
-        healthy_ = ready_ && now - lastGood_ < 1000;
-        // Authenticated downlink before any REPLY proves the RX still has keys. So does
-        // authenticated downlink when the 10 s retry is due after CONFIRM: the RX is
-        // not finishing that exchange.
-        if (probing_ && healthy_ && (outgoing_[1] == 1 || now - lastStart_ >= 10000))
-            probing_ = output_ = false;
-        probing = probing_;
-        // Only idle envelopes after our CONFIRM: the RX lost the handshake (rebooted)
-        // and can never answer it. Start over now instead of after the 10 s retry.
-        // A live RX repeats REPLY or READY, which resets the run, so idle envelopes
-        // heard between its frames do not restart the handshake. The same goes for
-        // whole messages of another exchange: the RX has moved on from ours.
-        lost = tx_ && output_ && outgoing_[1] == 3 && // 3: CONFIRM
-               (idleRun_ >= kLostIdleRun || strayRun_ >= kLostStrayRun);
+        busy = output_;
+        asks = asks_;
+        asker = asker_;
+        // After our CONFIRM: the RX has restarted, or is in another exchange
+        lost = confirms() && (idleRun_ >= kLostIdleRun || strays_ >= kLostStrays);
+        paused = paused_;
     }
-    uint8_t out[50];
-    // Telemetry loss alone keeps the session, like stock ELRS keeps sending RC.
-    // Idle envelopes (a keyless RX, e.g. after a reboot) with no authenticated
-    // downlink only start a probe: they carry no authentication, so the current keys
-    // stay in use until the RX answers a fresh HELLO with an authenticated REPLY.
-    // An RX busy with an exchange we are not part of sends no idle envelopes, so its
-    // messages start a probe too.
-    const bool probe = ready && (idle || stray) && now - lastGood_ >= 1000 &&
-                       (!probing || lost || now - lastStart_ >= 10000) &&
-                       (!noEntropy_ || now - lastStart_ >= 10000);
-    if (tx_ && (!started_ || restart || probe || (!ready && (lost || now - lastStart_ >= 10000)))) {
-        {
-            MurmurLock lock;
-            if (!probe) { ready_ = false; invalidate_(); }
-            probing_ = probe;
-            output_ = false;
-        }
-        uint8_t result = session_.start(out);
-        started_ = true;
-        lastStart_ = now;
-        noEntropy_ = !(result & MurmurSession::Send);
-        if (!noEntropy_) publish(out);
-        // No entropy for a probe: keep the session as it is and retry in 10 s.
-        else if (probe) { MurmurLock lock; probing_ = false; }
+    if (tx_) {
+        if (!started_ || restart)
+            call(now, 0, true);
+        else if (lost)
+            call(now, callee_, false);
+        else if (!ready && (!busy || now - lastStart_ >= kRetry)) {
+            if (!noEntropy_ || now - lastStart_ >= kRetry) call(now, 0, false);
+        } else if (ready && !busy && asks && !paused && (!noEntropy_ || now - lastStart_ >= kRetry))
+            call(now, asker, false);
     } else if (restart) {
         MurmurLock lock;
         invalidate_();
@@ -156,71 +295,122 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now)
 
     // At most one received frame per loop, and therefore at most one HMAC
     // exchange step. An unauthenticated RF flood cannot make an unbounded loop.
-    uint8_t frame[6], message[50];
+    uint8_t frame[6], message[MurmurSession::MessageSize], out[MurmurSession::MessageSize];
     {
         MurmurLock lock;
-        if (!count_) return Nothing;
+        if (!count_) return told ? Envelope : Nothing;
         memcpy(frame, incoming_[head_], 6);
         head_ = (head_ + 1) % 8;
         --count_;
     }
-    if (!assembler_.receive(frame, 6, message)) return assembler_.fits() ? Fragment : Nothing;
-    // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
-    // A REPLY without authenticated downlink for a second: the RX may have rebooted
-    // into an exchange we are not part of, even one for our own cancelled HELLO. A
-    // READY then, other than the current session's (which the RX repeats until it
-    // hears valid uplink): the RX finished an exchange we dropped, on other keys. Note
-    // it, so the next poll starts a fresh probe. A needless probe keeps the keys and RC.
-    bool keyed, quiet;
+    const bool whole = assembler_.receive(frame, 6, message);
+    // Our REPLY goes on while the TX is still at it. At a slow rate its answer can take longer than 5 s.
+    if (!tx_ && outgoing_[1] == 2 && (whole || assembler_.fits())) lastHeard_ = now;
+    if (!whole) return assembler_.fits() ? Fragment : Nothing;
+    const bool reply = tx_ && message[1] == 2; // 2: REPLY
+    const uint32_t from = MurmurSession::sender(message); // of a REPLY
     {
         MurmurLock lock;
-        keyed = tx_ && ready_ && !probing_;
-        quiet = !goodData_ && now - lastGood_ >= 1000;
-    }
-    if (keyed) {
-        // 2: REPLY, 4: READY. Checking a READY takes an HMAC, so not under the lock.
-        if (quiet && (message[1] == 2 || (message[1] == 4 && !session_.isCurrentReady(message)))) {
-            MurmurLock lock;
-            if (!goodData_) stray_ = true;
+        if (tx_ && !output_) { // nobody is being called
+            if (reply) { asks_ = true; asker_ = from; }
+            return Fragment;
         }
-        return Fragment;
+        // A HELLO to any RX is for those whose keys are not good. The TX doesn't wait for our READY any more.
+        if (!tx_ && message[1] == 1 && healthy_ && !this->asks()) { output_ = false; return Fragment; }
     }
     session_.tick(now);
+    if (reply) {
+        MurmurLock lock;
+        // The RC key can be a new one if no RX uses it: we have just started, or its only RX has lost it
+        const bool renew = !shared_ || (from == owner_ && !others_ && !offered_ && MurmurSession::keyless(message));
+        if (renew) share_ = !shared_ && !MurmurSession::alone(message);
+        const bool mute = !silent_ && from != owner_;
+        // It had keys before our start, and has met another RX. That one may be flying, although we don't hear it.
+        const bool several = others_ || (renew ? share_ && !MurmurSession::keyless(message) : from != owner_);
+        session_.offer(count, mute * MurmurSession::Mute | (share_ || sharing_) * MurmurSession::Share |
+                              several * MurmurSession::Several, renew);
+    }
     const uint8_t result = session_.receiveFramed(message, out);
     if (result != MurmurSession::Ignored) {
         assembler_.used();
-        strayRun_ = 0;
-    } else if (tx_) {
-        // After our CONFIRM, a message of another exchange (see lost, above). A second
-        // one also makes a probe due again, as an idle envelope does. One alone does
-        // not: a stale message, or one put together from two messages under the same
-        // ID, must not drop an exchange that the RX may already have completed.
+        strays_ = 0;
+    } else {
         MurmurLock lock;
-        if (outgoing_[1] == 3) { // 3: CONFIRM
-            if (strayRun_ < kLostStrayRun) strayRun_ += MurmurSessionFrames::fragments(message[1]);
-            if (strayMessages_ < kStrayMessages) ++strayMessages_;
-            if (strayMessages_ >= kStrayMessages) stray_ = true;
+        if (tx_) {
+            if (reply && (uint16_t)from != callee_) { stranger_ = frame[0] >> 4; asks_ = true; asker_ = from; }
+            else if (confirms() && strays_ < kLostStrays) strays_ += MurmurSessionFrames::fragments(message[1]);
+        } else {
+            // The TX talks to another RX. That one has the answer it waits for, so ours is of no use.
+            stranger_ = frame[0] >> 4;
+            hush_ = 2;
+            output_ = false;
+            if (message[1] == 5) { session_.meet(); others_ = true; } // 5: GRANT
         }
     }
     if (result & MurmurSession::Activated) {
-        uint8_t up[16], down[16];
-        session_.getKeys(up, down);
+        finished(now, result & MurmurSession::NewUplink);
+        MurmurLock lock;
+        if (tx_) stranger_ = frame[0] >> 4; // the RX may repeat its READY a few times
+    }
+    if (result & MurmurSession::Send) {
         {
             MurmurLock lock;
-            install_(up, down);
+            lastHeard_ = lastStart_ = now;
+            run_ = 0;
+            stranger_ = 16;
+            if (tx_) {
+                callee_ = from;
+                if (result & MurmurSession::NewUplink) {
+                    uint8_t up[16];
+                    session_.getUplink(up);
+                    install_(up, nullptr, session_.uplinkCount());
+                    clean(up);
+                    owner_ = from;
+                } else if (from != owner_)
+                    others_ = true;
+                shared_ = offered_ = true;
+                lastTold_ = now;
+            }
+        }
+        publish(out);
+    }
+    return result != MurmurSession::Ignored ? Message : Fragment;
+}
+
+void MurmurLink::finished(uint32_t now, bool newUplink)
+{
+    uint8_t up[16], down[16];
+    session_.getKeys(up, down);
+    const uint32_t tag = session_.sessionTag();
+    const bool mute = session_.says(MurmurSession::Mute);
+    {
+        MurmurLock lock;
+        if (tx_ ? share_ : session_.says(MurmurSession::Share)) { sharing_ = true; sharedAt_ = now; }
+        share_ = false;
+        others_ = session_.says(MurmurSession::Several);
+        if (tx_) {
+            offered_ = false;
+            if (!mute) {
+                install_(nullptr, down, 0);
+                owner_ = session_.peer();
+                mine_ = tag;
+                ready_ = true;
+                haveData_ = goodData_ = false;
+                lastGood_ = now;
+            }
+            output_ = asks_ = false;
+            lastTold_ = now;
+        } else {
+            install_(newUplink ? up : nullptr, down, session_.uplinkCount());
+            mine_ = tag;
+            quiet_ = mute;
+            asking_ = wrongKeys_ = false;
+            if (newUplink) haveData_ = goodData_ = false;
             ready_ = true;
-            probing_ = false;
-            output_ = false;
-            goodData_ = false;
-            haveData_ = false;
-            idle_ = 0;
-            stray_ = false; // what arrived during the exchange is settled now
-            strayRun_ = strayMessages_ = 0;
             lastGood_ = now;
         }
-        clean(up); clean(down);
+        lastDone_ = now;
     }
-    if (result & MurmurSession::Send) publish(out);
-    return result != MurmurSession::Ignored ? Message : Fragment;
+    clean(up); clean(down);
 }
 #endif

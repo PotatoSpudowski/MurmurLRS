@@ -17,15 +17,17 @@ extern uint8_t MurmurTestDecryptAttempts();
 
 CRSFEndpoint *crsfEndpoint = nullptr;
 uint32_t ChannelData[CRSF_NUM_CHANNELS];
-extern void MurmurInstallSessionKeys(const uint8_t up[16], const uint8_t down[16]);
-static void initSession(bool tx)
+extern void MurmurInstallSessionKeys(const uint8_t *up, const uint8_t *down, uint32_t count);
+extern void MurmurResetCounter();
+// known: the RX has just got the TX's count along with the key. Otherwise it has to find it, as after a disconnect.
+static void initSession(bool tx, bool known = false)
 {
     const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
     MurmurInit(tx);
-    MurmurInstallSessionKeys(up, down);
+    MurmurInstallSessionKeys(up, down, 0);
+    if (!known) MurmurResetCounter();
 }
 extern void MurmurTrackNonce();
-extern void MurmurResetCounter();
 extern void MurmurResyncCounter(uint32_t missedSlots);
 
 static OTA_Packet_s packets[24];
@@ -36,7 +38,7 @@ static void prepare(uint8_t packetSize, bool senderTx = true, uint32_t start = 1
     OtaUpdateSerializers(smWideOr8ch, packetSize);
     payloadSize = (packetSize == OTA4_PACKET_SIZE ? OTA4_CRC_CALC_LEN : OTA8_CRC_CALC_LEN) - 1;
     OtaNonce = 0;
-    initSession(senderTx);
+    initSession(senderTx, true);
     for (uint32_t counter = 0; counter < start; ++counter) {
         OtaNonce = counter;
         MurmurTrackNonce();
@@ -195,7 +197,7 @@ void test_rate_reset_reserves_fresh_counters()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
         OtaUpdateSerializers(smWideOr8ch, size);
-        initSession(true);
+        initSession(true, true);
         OTA_Packet_s first{};
         first.std.type = PACKET_TYPE_DATA;
         OtaNonce = 0;
@@ -232,7 +234,7 @@ void test_silent_ticks_preserve_nonce_epoch()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
         OtaUpdateSerializers(smWideOr8ch, size);
-        initSession(true);
+        initSession(true, true);
         OTA_Packet_s first{};
         first.std.type = PACKET_TYPE_DATA;
         OtaNonce = 0;
@@ -257,29 +259,31 @@ void test_production_packet_timing()
         const unsigned count = 4096;
         std::vector<OTA_Packet_s> frames(count);
         OtaUpdateSerializers(smWideOr8ch, size);
-        initSession(true);
+        OtaNonce = 0;
+        initSession(true, true);
         for (unsigned i = 0; i < count; ++i) {
             OtaNonce = i;
             frames[i].std.type = PACKET_TYPE_DATA;
             OtaGeneratePacketCrc(&frames[i]);
         }
+        OtaNonce = 0;
         initSession(false);
-        for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned i = 0; i < 4; ++i) {
             OtaNonce = i;
             bool accepted = OtaValidatePacketCrc(&frames[i]);
-            TEST_ASSERT_EQUAL(i == 2, accepted);
+            TEST_ASSERT_EQUAL(i == 3, accepted);
         }
         unsigned accepted = 0;
         auto start = std::chrono::steady_clock::now();
-        for (unsigned i = 3; i < count; ++i) {
+        for (unsigned i = 4; i < count; ++i) {
             OtaNonce = i;
             accepted += OtaValidatePacketCrc(&frames[i]);
         }
         auto elapsed = std::chrono::duration<double, std::micro>(
             std::chrono::steady_clock::now() - start).count();
-        TEST_ASSERT_EQUAL_UINT(count - 3, accepted);
+        TEST_ASSERT_EQUAL_UINT(count - 4, accepted);
         std::printf("Host OTA%u locked validation: %.3f us/packet (%u packets)\n",
-                    size == OTA4_PACKET_SIZE ? 4 : 8, elapsed / (count - 3), count - 3);
+                    size == OTA4_PACKET_SIZE ? 4 : 8, elapsed / (count - 4), count - 4);
     }
 }
 
@@ -343,12 +347,12 @@ void test_handshake_through_production_ota_hooks()
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
         for (bool localTx : {false,true}) {
             OtaUpdateSerializers(smWideOr8ch,size);
-            uint8_t localRandom=10, peerRandom=60, master[16], message[50];
+            uint8_t localRandom=10, peerRandom=60, master[16], message[MurmurSession::MessageSize];
             MurmurInit(localTx,fixtureRandom,&localRandom);
             MurmurGetEncKey(master);
             MurmurSession peer(!localTx,master,fixtureRandom,&peerRandom);
             MurmurSessionFrames frames;
-            unsigned changes=0; // MurmurSessionChanged() fires once when the session becomes ready
+            unsigned changes=0; // MurmurSessionChanged() fires once, when nobody needs many telemetry slots any more
             if (!localTx) { peer.start(message); frames.queue(message); }
             for (unsigned step=0; step<1000; ++step) {
                 OtaNonce=step;
@@ -360,7 +364,7 @@ void test_handshake_through_production_ota_hooks()
                     OtaGeneratePacketCrc(&packet);
                     TEST_ASSERT_EQUAL(PACKET_TYPE_SESSION,packet.std.type);
                     if (step%7 && frames.receive(reinterpret_cast<uint8_t *>(&packet)+1,6,message)) {
-                        uint8_t reply[50];
+                        uint8_t reply[MurmurSession::MessageSize];
                         if (peer.receiveFramed(message,reply) & MurmurSession::Send) frames.queue(reply);
                     }
                 }
@@ -376,13 +380,33 @@ void test_handshake_through_production_ota_hooks()
             }
             TEST_ASSERT_TRUE(MurmurSessionReady());
             TEST_ASSERT_TRUE(peer.active());
-            TEST_ASSERT_EQUAL(1,changes);
-            TEST_ASSERT_FALSE(MurmurSessionChanged());
+            TEST_ASSERT_EQUAL(localTx,changes);
             uint8_t up[16], down[16];
             peer.getKeys(up,down);
+            const unsigned payload=(size==OTA4_PACKET_SIZE ? OTA4_CRC_CALC_LEN : OTA8_CRC_CALC_LEN)-1;
+            // The RX repeats its READY until some data comes in
+            uint32_t counter=OtaNonce;
+            for (unsigned ms=2000; MurmurNeedsTelemetry(); ms+=100) {
+                TEST_ASSERT_FALSE(localTx);
+                TEST_ASSERT_LESS_THAN(2500,ms);
+                {
+                    OtaNonce=++counter;
+                    MurmurTrackNonce();
+                    OTA_Packet_s sticks{};
+                    sticks.std.type=PACKET_TYPE_DATA;
+                    const uint16_t tag=murmur_encrypt_packet(up,counter,PACKET_TYPE_DATA,0,
+                        reinterpret_cast<uint8_t *>(&sticks)+1,payload,size==OTA4_PACKET_SIZE ? 14 : 16);
+                    if (size==OTA4_PACKET_SIZE) { sticks.std.crcHigh=tag>>8; sticks.std.crcLow=tag; }
+                    else sticks.full.crc=tag;
+                    TEST_ASSERT_TRUE(OtaValidatePacketCrc(&sticks));
+                }
+                MurmurPoll(ms);
+                if (MurmurSessionChanged()) ++changes;
+            }
+            TEST_ASSERT_EQUAL(1,changes);
+            TEST_ASSERT_FALSE(MurmurSessionChanged());
             OTA_Packet_s data{};
             data.std.type=PACKET_TYPE_DATA;
-            const unsigned payload=(size==OTA4_PACKET_SIZE ? OTA4_CRC_CALC_LEN : OTA8_CRC_CALC_LEN)-1;
             memset(reinterpret_cast<uint8_t *>(&data)+1,0x44,payload);
             OtaGeneratePacketCrc(&data);
             const uint16_t mac = size==OTA4_PACKET_SIZE ? (data.std.crcHigh<<8)|data.std.crcLow : data.full.crc;
@@ -427,7 +451,7 @@ void test_sparse_downlink_acquires_across_epochs()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE,OTA8_PACKET_SIZE}) {
         OtaUpdateSerializers(smWideOr8ch,size);
-        OtaNonce=0; initSession(false);
+        OtaNonce=0; initSession(false, true);
         for (unsigned slot=0;slot<=256;++slot) {
             OtaNonce=slot; MurmurTrackNonce();
             if (slot%128==0) {
@@ -485,9 +509,9 @@ void test_rate_recovery_preserves_live_history_with_clock_overshoot()
         for (unsigned overshoot : {0U, 10U, 50U}) {
             OtaUpdateSerializers(smWideOr8ch, size);
             OtaNonce = 0; initSession(false);
-            for (unsigned slot = 0; slot < 1000; ++slot) {
+            for (unsigned slot = 1; slot < 1000; ++slot) {
                 OtaNonce = slot; MurmurTrackNonce();
-                TEST_ASSERT_EQUAL(slot >= 2, receivePeer(slot, size));
+                TEST_ASSERT_EQUAL(slot >= 3, receivePeer(slot, size));
             }
             for (unsigned tick = 1; tick <= overshoot * 256; ++tick) {
                 OtaNonce = 999 + tick; MurmurTrackNonce();
@@ -514,8 +538,9 @@ void test_acquisition_revisits_epochs_after_nonce_phase_recovers()
         for (uint32_t peerEpoch : {3U, 20U}) {
             OtaUpdateSerializers(smWideOr8ch, size);
             OtaNonce = 0; initSession(false);
-            for (unsigned slot = 0; slot < 3; ++slot) {
-                OtaNonce = slot; MurmurTrackNonce(); receivePeer(slot, size);
+            for (unsigned slot = 1; slot <= 3; ++slot) {
+                OtaNonce = slot; MurmurTrackNonce();
+                TEST_ASSERT_EQUAL(slot == 3, receivePeer(slot, size));
             }
             MurmurResetCounter();
             const uint32_t start = peerEpoch << 8;
@@ -581,10 +606,10 @@ static uint32_t lockReceiver(uint8_t size, bool tx = false)
 {
     OtaUpdateSerializers(smWideOr8ch, size);
     OtaNonce = 0; initSession(tx);
-    uint32_t counter = 0;
+    uint32_t counter = 1;
     for (; counter < 600; ++counter) {
         OtaNonce = counter; MurmurTrackNonce();
-        TEST_ASSERT_EQUAL(counter >= 2, receivePeer(counter, size, tx));
+        TEST_ASSERT_EQUAL(counter >= 3, receivePeer(counter, size, tx));
     }
     return counter;
 }
@@ -683,7 +708,7 @@ void test_every_good_packet_counts_in_a_deep_fade()
     }
 }
 
-// Once our count may be wrong, one packet that fits it is no proof any more.
+// Once our count may be wrong, one packet that fits it is no proof any more. New keys come with their count.
 void test_fade_does_not_vouch_for_a_new_count()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
@@ -696,11 +721,11 @@ void test_fade_does_not_vouch_for_a_new_count()
             else if (change == 1) MurmurResetCounter(); // disconnect or rate change
             else {
                 const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
-                MurmurInstallSessionKeys(up, down);
+                MurmurInstallSessionKeys(up, down, 0);
                 counter = OtaNonce;
             }
             for (unsigned i = 1; i <= 3; ++i) {
-                TEST_ASSERT_EQUAL(i == 3, receivePeer(counter, size));
+                TEST_ASSERT_EQUAL(i == 3 || change == 2, receivePeer(counter, size));
                 OtaNonce = ++counter; MurmurTrackNonce();
             }
         }
@@ -865,7 +890,7 @@ void test_finding_the_count_is_not_out_of_step()
                 counter += 3 * 256;
             } else {
                 const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
-                MurmurInstallSessionKeys(up, down);
+                MurmurInstallSessionKeys(up, down, 0);
                 counter = 2 * 256 + OtaNonce;
             }
             unsigned good = 0;
@@ -889,16 +914,201 @@ void test_finding_the_count_is_not_out_of_step()
     }
 }
 
+// The count of the TX's latest packet comes along with the key. So the first packet after it is good at once, and an
+// older one never.
+void test_first_packet_counts_when_the_count_came_with_the_key()
+{
+    const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) for (uint32_t count : {40U, 255U, 1000U, 70143U}) {
+        OtaUpdateSerializers(smWideOr8ch, size);
+        for (unsigned later : {1U, 2U, 30U, 255U}) {
+            OtaNonce = count + later;
+            MurmurInit(false);
+            MurmurInstallSessionKeys(up, down, count);
+            TEST_ASSERT_TRUE(receivePeer(count + later, size));
+            TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
+            TEST_ASSERT_FALSE(receivePeer(count + later, size));
+        }
+        for (unsigned before : {0U, 1U, 30U}) {
+            OtaNonce = count - before;
+            MurmurInit(false);
+            MurmurInstallSessionKeys(up, down, count);
+            for (unsigned i = 0; i < 20; ++i) TEST_ASSERT_FALSE(receivePeer(count - before, size));
+        }
+        // With a new key it is the TX's slot. The message may have been on its way for longer than the slots repeat.
+        OtaNonce = count;
+        MurmurInit(false);
+        for (unsigned slot = 0; slot < 700; ++slot) { ++OtaNonce; MurmurTrackNonce(); }
+        MurmurInstallSessionKeys(up, down, count);
+        unsigned refused = 0;
+        for (uint32_t counter = count + 701; ; ++counter) {
+            OtaNonce = counter; MurmurTrackNonce();
+            const bool good = receivePeer(counter, size);
+            MurmurPoll(0);
+            if (good) break;
+            TEST_ASSERT_LESS_THAN(8, ++refused);
+        }
+    }
+}
+
+// The TX counts with a new key from the slot in which it sends that key for the first time. The key goes in a moment
+// later, perhaps in the next epoch.
+void test_count_of_a_new_key_begins_with_the_exchange()
+{
+    const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        OtaUpdateSerializers(smWideOr8ch, size);
+        const unsigned payload = (size == OTA4_PACKET_SIZE ? OTA4_CRC_CALC_LEN : OTA8_CRC_CALC_LEN) - 1;
+        for (uint8_t first : {250, 3}) {
+            const uint32_t expected = first == 250 ? 0x103 : 0x03;
+            MurmurInit(true);
+            OtaNonce = 3;
+            MurmurInstallSessionKeys(up, nullptr, first);
+            TEST_ASSERT_FALSE(receivePeer(expected, size, true)); // no key for telemetry yet
+            OTA_Packet_s packet{};
+            packet.std.type = PACKET_TYPE_DATA;
+            OtaGeneratePacketCrc(&packet);
+            const uint16_t mac = size == OTA4_PACKET_SIZE ? (packet.std.crcHigh << 8) | packet.std.crcLow : packet.full.crc;
+            TEST_ASSERT_TRUE(murmur_decrypt_packet(up, expected, PACKET_TYPE_DATA, 0,
+                reinterpret_cast<uint8_t *>(&packet) + 1, payload, mac, size == OTA4_PACKET_SIZE ? 14 : 16));
+            // Telemetry with the key of that exchange. The RC key and its count stay.
+            MurmurInstallSessionKeys(nullptr, down, 0);
+            TEST_ASSERT_TRUE(receivePeer(3, size, true));
+            OtaNonce = 4;
+            packet = {};
+            packet.std.type = PACKET_TYPE_DATA;
+            OtaGeneratePacketCrc(&packet);
+            const uint16_t next = size == OTA4_PACKET_SIZE ? (packet.std.crcHigh << 8) | packet.std.crcLow : packet.full.crc;
+            TEST_ASSERT_TRUE(murmur_decrypt_packet(up, expected + 1, PACKET_TYPE_DATA, 0,
+                reinterpret_cast<uint8_t *>(&packet) + 1, payload, next, size == OTA4_PACKET_SIZE ? 14 : 16));
+        }
+    }
+}
+
+// An exchange in flight, for example after the TX hasn't heard the RX for a while: only the telemetry key is new.
+// The packets with the sticks go on to count, and none of them counts twice.
+void test_new_telemetry_key_keeps_the_count_of_the_sticks()
+{
+    const uint8_t down[16] = {9,9,9};
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        uint32_t counter = lockReceiver(size);
+        for (uint32_t count : {counter - 1, counter - 100}) { // it may be on its way for some time
+            MurmurInstallSessionKeys(nullptr, down, count);
+            OtaNonce = counter - 1;
+            TEST_ASSERT_FALSE(receivePeer(counter - 1, size));
+            OtaNonce = counter; MurmurTrackNonce();
+            TEST_ASSERT_TRUE(receivePeer(counter++, size));
+        }
+        // The RX has heard nothing for 300 slots
+        for (unsigned i = 0; i < 300; ++i) { OtaNonce = counter++; MurmurTrackNonce(); }
+        MurmurInstallSessionKeys(nullptr, down, counter - 1);
+        for (unsigned i = 1; i <= 10; ++i) TEST_ASSERT_FALSE(receivePeer(counter - i, size));
+        OtaNonce = counter; MurmurTrackNonce();
+        TEST_ASSERT_TRUE(receivePeer(counter, size));
+    }
+}
+
+// If a SYNC moves the count of the RX by more than one slot, the TX has probably restarted. It will have a new key then,
+// and a single packet that fits the old one by chance must not move the sticks.
+void test_sync_out_of_step_needs_three_packets()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) for (int moved : {-1, 0, 1, 2, 5, 100}) {
+        uint32_t counter = lockReceiver(size) - 1 + moved;
+        OtaNonce = counter; MurmurSyncNonce();
+        counter += 2;
+        for (unsigned i = 1; i <= 3; ++i, ++counter) {
+            OtaNonce = counter; MurmurTrackNonce();
+            TEST_ASSERT_EQUAL(moved < 2 || i == 3, receivePeer(counter, size));
+        }
+    }
+}
+
+// While the TX gives its key to another RX, it sends the sticks in every other slot: with the same key, and no count twice.
+void test_sticks_go_on_while_another_receiver_gets_the_key()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        OtaUpdateSerializers(smWideOr8ch, size);
+        const uint8_t length = (size == OTA4_PACKET_SIZE ? OTA4_CRC_CALC_LEN : OTA8_CRC_CALC_LEN) - 1;
+        uint8_t localRandom = 10, peerRandom = 60, master[16], up[16], unused[16];
+        bool known = false;
+        OtaNonce = 0;
+        MurmurInit(true, fixtureRandom, &localRandom);
+        MurmurGetEncKey(master);
+        TEST_ASSERT_FALSE(MurmurKeyIsShared());
+        uint32_t now = 0, counter = 0;
+        const auto fits = [&](const OTA_Packet_s &packet, uint32_t count) {
+            OTA_Packet_s copy = packet;
+            uint8_t *bytes = reinterpret_cast<uint8_t *>(&copy);
+            const bool wide = size == OTA4_PACKET_SIZE;
+            return murmur_decrypt_packet(up, count, wide ? PACKET_TYPE_DATA : bytes[0], 0, bytes + 1, length,
+                wide ? packet.std.crcHigh << 8 | packet.std.crcLow : packet.full.crc, wide ? 14 : 16) != 0;
+        };
+        for (uint32_t id : {0x12345U, 0x23456U, 0x34567U}) {
+            MurmurSession peer(false, master, fixtureRandom, &peerRandom, id);
+            MurmurSessionFrames in, out;
+            uint8_t message[MurmurSession::MessageSize], reply[MurmurSession::MessageSize];
+            const bool shared = MurmurKeyIsShared();
+            TEST_ASSERT_EQUAL(id != 0x12345U, shared);
+            unsigned sticks = 0, fragments = 0;
+            for (unsigned step = 0; !peer.active() || !MurmurSessionReady() || MurmurNeedsTelemetry(); ++step) {
+                TEST_ASSERT_LESS_THAN(4000, step);
+                now += 5; ++OtaNonce; ++counter;
+                MurmurTrackNonce();
+                MurmurPoll(now);
+                OTA_Packet_s packet{};
+                if (step & 1) { // an answer of the RX
+                    uint8_t frame[6];
+                    packet.std.type = PACKET_TYPE_SESSION;
+                    if (!out.next(frame)) {
+                        if (peer.active()) continue;
+                        const uint8_t envelope[6] = {15, (uint8_t)id, (uint8_t)(id >> 8), 0, 0, 0};
+                        if (peer.retry(message)) { out.queue(message); out.next(frame); }
+                        else memcpy(frame, envelope, 6);
+                    }
+                    memcpy(reinterpret_cast<uint8_t *>(&packet) + 1, frame, 6);
+                    OtaGeneratePacketCrc(&packet);
+                    OtaValidatePacketCrc(&packet);
+                    continue;
+                }
+                if (MurmurPrepareSessionPacket(&packet)) {
+                    ++fragments;
+                    if (in.receive(reinterpret_cast<uint8_t *>(&packet) + 1, 6, message) &&
+                        (peer.receiveFramed(message, reply) & MurmurSession::Send)) out.queue(reply);
+                    continue;
+                }
+                TEST_ASSERT_TRUE(MurmurKeyIsShared());
+                ++sticks;
+                packet.std.type = PACKET_TYPE_DATA;
+                memset(reinterpret_cast<uint8_t *>(&packet) + 1, 0x5a, length);
+                OtaGeneratePacketCrc(&packet);
+                TEST_ASSERT_EQUAL(PACKET_TYPE_DATA, packet.std.type);
+                if (!shared && !peer.active()) continue; // the key isn't known here yet
+                if (!shared && !known) {
+                    peer.getKeys(up, unused);
+                    for (counter = OtaNonce; !fits(packet, counter); counter += 256) TEST_ASSERT_LESS_THAN(1024, counter);
+                    known = true;
+                }
+                TEST_ASSERT_TRUE(fits(packet, counter)); // one more in every slot
+            }
+            uint8_t key[16];
+            peer.getKeys(key, unused);
+            TEST_ASSERT_EQUAL_MEMORY(up, key, 16);
+            if (shared) TEST_ASSERT_GREATER_THAN(fragments, sticks + 5);
+        }
+    }
+}
+
 void test_failed_validation_has_fixed_crypto_budget()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
         OtaUpdateSerializers(smWideOr8ch, size);
         OtaNonce = 0; initSession(false);
-        for (unsigned slot = 0; slot < 3; ++slot) {
-            OtaNonce = slot; MurmurTrackNonce(); receivePeer(slot, size);
+        for (unsigned slot = 1; slot <= 3; ++slot) {
+            OtaNonce = slot; MurmurTrackNonce();
+            TEST_ASSERT_EQUAL(slot == 3, receivePeer(slot, size));
         }
         // Exercise both locked fallback and unlocked scanning after failures.
-        for (unsigned slot = 3; slot < 512; ++slot) {
+        for (unsigned slot = 4; slot < 512; ++slot) {
             OtaNonce = slot; MurmurTrackNonce();
             auto packet = peerPacket(slot, size);
             reinterpret_cast<uint8_t *>(&packet)[2] ^= 0x80;
@@ -932,7 +1142,8 @@ static void findTelemetry(uint8_t size, unsigned silence, int distance, unsigned
     OtaNonce = 0;
     MurmurInit(true, fixtureRandom, &random);
     for (unsigned i = 0; i < 1000; ++i) MurmurPoll(0); // the first HELLO drops the keys
-    MurmurInstallSessionKeys(up, down);
+    MurmurInstallSessionKeys(up, down, 0);
+    MurmurResetCounter();
     uint32_t counter = 0;
     auto pass = [&](unsigned slots) {
         while (slots--) {
@@ -1126,6 +1337,11 @@ int main()
     RUN_TEST(test_different_counts_do_not_confirm_each_other);
     RUN_TEST(test_packets_whole_epochs_away_are_out_of_step);
     RUN_TEST(test_finding_the_count_is_not_out_of_step);
+    RUN_TEST(test_first_packet_counts_when_the_count_came_with_the_key);
+    RUN_TEST(test_count_of_a_new_key_begins_with_the_exchange);
+    RUN_TEST(test_new_telemetry_key_keeps_the_count_of_the_sticks);
+    RUN_TEST(test_sync_out_of_step_needs_three_packets);
+    RUN_TEST(test_sticks_go_on_while_another_receiver_gets_the_key);
     RUN_TEST(test_failed_validation_has_fixed_crypto_budget);
     RUN_TEST(test_acquisition_revisits_epochs_after_nonce_phase_recovers);
     RUN_TEST(test_learned_nonce_offset_remains_fast_across_wrap);

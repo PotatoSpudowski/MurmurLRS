@@ -218,10 +218,13 @@ extern uint32_t debugRcvrLinkstatsPacketId;
 #if defined(MURMUR_ENCRYPT)
 #include "MurmurLink.h"
 #define PACKET_TYPE_SESSION 0b11
-void MurmurInit(bool is_tx, MurmurSession::Random random = MurmurRandom, void *context = nullptr);
+// receiver: RX only, MurmurReceiverId() of the chip's address
+void MurmurInit(bool is_tx, MurmurSession::Random random = MurmurRandom, void *context = nullptr, uint32_t receiver = 0);
+uint32_t MurmurReceiverId(const void *chip, size_t length);
 void MurmurGetEncKey(uint8_t out[16]);
 void MurmurResetCounter();
 void MurmurSyncNonce();
+void MurmurExpectNewKey(); // RX: the TX is in another place of the hop sequence than we thought
 void MurmurTrackNonce();
 MurmurLink::Heard MurmurPoll(uint32_t now);
 #if defined(MURMUR_LINK_DIAGNOSTICS)
@@ -236,11 +239,18 @@ MurmurDiagnostics MurmurGetDiagnostics();
 void MurmurRecordSlotIgnored(const OTA_Packet_s *packet);
 #endif
 bool MurmurSessionReady();
+bool MurmurNeedsTelemetry(); // an RX needs many slots to get its keys, so use 1:2
 bool MurmurSessionChanged();
 bool MurmurHasAuthenticatedData();
 bool MurmurNonceAligned();
 bool MurmurOutOfStep();
 bool MurmurPrepareSessionPacket(OTA_Packet_s *packet);
+// Once per telemetry slot. RX: false to leave it free for another RX. TX: false if the RX does that
+bool MurmurUseTelemetrySlot(uint8_t denom);
+bool MurmurCompany(); // TX: an RX that we don't hear may be waiting for us
+bool MurmurSeveralReceivers(); // TX: an RX that we don't hear may be flying
+bool MurmurHasJustStarted(); // TX: the RX that it has found may not be the only one that needs the new key
+bool MurmurKeyIsShared(); // TX: an RX may have the key of our packets, also during an exchange with another one
 // Gemini telemetry: one encrypted packet on both radios. Two different packets
 // per slot need two counters, which pushes the RX ahead faster than the TX follows.
 #define OTA_GEMINI_SPLIT_DL 0
