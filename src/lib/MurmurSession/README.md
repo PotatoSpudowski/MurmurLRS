@@ -163,8 +163,10 @@ This fits the six-byte standard payload and also fits the full-resolution
 payload without growing OTA packet sizes. On the radio link the transfer ID is
 four bits of the message's tag, so a message sent again keeps its ID. If one of
 the sender's last four messages has the same one, the peer may still have
-fragments of that, so the new message takes the next free ID. The ID is an
-assembly aid, not an authentication or replay mechanism.
+fragments of that, so the new message takes the next free ID. An RX that has
+restarted doesn't know its last IDs, so the TX forgets all fragments from before
+when it starts an exchange. The ID is an assembly aid, not an authentication or
+replay mechanism.
 
 Assembly uses two fixed slots, so frames of another message do not discard the
 one in progress. A message that has stopped coming gives up its slot after twelve

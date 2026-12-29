@@ -635,7 +635,7 @@ MurmurSessionFrames::MurmurSessionFrames()
       haveOutgoing_(false), sending_(false)
 {
     memset(outgoing_, 0, sizeof(outgoing_));
-    memset(slots_, 0, sizeof(slots_));
+    clear();
 }
 
 void MurmurSessionFrames::queue(const uint8_t message[MurmurSession::MessageSize])
@@ -748,5 +748,11 @@ bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
 void MurmurSessionFrames::used()
 {
     if (last_ < 2) slots_[last_].used = true;
+}
+
+void MurmurSessionFrames::clear()
+{
+    memset(slots_, 0, sizeof(slots_));
+    last_ = at_ = 2;
 }
 #endif

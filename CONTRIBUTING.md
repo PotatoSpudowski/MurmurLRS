@@ -79,8 +79,8 @@ cd src
 MURMUR_BINDING_PHRASE=ci-only-not-a-secret ../venv/bin/pio test -e native_murmur
 ```
 
-This runs 175 tests. Add `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` to
-include the diagnostic regression for 176 tests. The phrase above is only a public
+This runs 176 tests. Add `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` to
+include the diagnostic regression for 177 tests. The phrase above is only a public
 test fixture.
 
 ### Link simulator

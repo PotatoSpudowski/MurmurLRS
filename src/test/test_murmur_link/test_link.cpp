@@ -975,6 +975,39 @@ void test_messages_in_a_row_have_different_ids() {
         TEST_ASSERT_EQUAL(reply[n & 1],answer(n));
     }
 }
+// The RX can have restarted, so its answer may have the ID of a message from before. The TX forgets that one when it
+// calls, and the answer needs only one round.
+void test_new_call_forgets_older_fragments() {
+    uint8_t id = 0;
+    for (int before = 0; before < 2; ++before) {
+        Pair p;
+        for (uint8_t k=0; k<11; ++k) {
+            const uint8_t older[6] = {(uint8_t)(id << 4 | k),1,2,3,4,k};
+            if (before && k > 5) p.tx->receive(older); // the first ones of the answer would complete it
+            p.tx->poll(p.time);
+        }
+        p.tx->requestRestart();
+        for (int k=0; k<3; ++k) p.tx->poll(p.time);
+        uint8_t f[6];
+        for (unsigned sent=0; sent!=Hello::kAll; sent |= 1 << (f[0] & 15)) {
+            TEST_ASSERT_TRUE(p.tx->takeFrame(f));
+            p.rx->receive(f); p.rx->poll(p.time);
+        }
+        for (int k=0; k<11; ++k) {
+            TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+            if (before) TEST_ASSERT_EQUAL(id,f[0] >> 4);
+            p.tx->receive(f); p.tx->poll(p.time);
+        }
+        id = f[0] >> 4;
+        for (int k=0; k<4; ++k) {
+            p.tx->poll(p.time);
+            TEST_ASSERT_TRUE(p.tx->takeFrame(f)); // CONFIRM
+            p.rx->receive(f); p.rx->poll(p.time);
+        }
+        p.rx->poll(p.time);
+        TEST_ASSERT_TRUE(p.rx->ready());
+    }
+}
 // The TX has restarted. The RX still has keys, but its telemetry says nothing to the TX. After a second without RC it
 // sends envelopes, which say what has come in of the HELLO.
 void test_rx_with_old_keys_tells_what_is_missing() {
@@ -1670,6 +1703,7 @@ int main() {
     RUN_TEST(test_wrong_envelopes_hold_nothing_back);
     RUN_TEST(test_reported_fragments_that_never_went_out);
     RUN_TEST(test_messages_in_a_row_have_different_ids);
+    RUN_TEST(test_new_call_forgets_older_fragments);
     RUN_TEST(test_rx_with_old_keys_tells_what_is_missing);
     RUN_TEST(test_probe_tells_what_is_missing);
     RUN_TEST(test_every_other_slot_is_free_with_several_receivers);

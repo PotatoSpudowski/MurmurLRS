@@ -300,6 +300,7 @@ void MurmurLink::call(uint32_t now, uint16_t to, bool renew)
         if (renew) { ready_ = shared_ = others_ = offered_ = sharing_ = false; mine_ = 0; invalidate_(); }
     }
     lateReply_ = 0;
+    assembler_.clear(); // no part of an older message can belong to the answer, but it may have the same ID
     uint8_t out[MurmurSession::MessageSize];
     const uint8_t result = session_.start(out, to);
     {
