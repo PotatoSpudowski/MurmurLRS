@@ -28,7 +28,11 @@ private:
     MurmurSessionFrames assembler_;
     Install install_;
     Invalidate invalidate_;
-    bool tx_, started_ = false;
+    bool tx_;
+    // TX start lifecycle: Boot (initial), Starting (sliced key pair while unkeyed),
+    // Probing (sliced key pair while active keys stay in use), Started.
+    enum class Start : uint8_t { Boot, Starting, Probing, Started };
+    Start start_ = Start::Boot;
     bool haveData_ = false, healthy_ = false, ready_ = false, goodData_ = false, restart_ = false;
     bool probing_ = false; // TX: new handshake pending while the current keys stay in use
     bool noEntropy_ = false; // TX: the last start got no key pair; retry after 10 s
@@ -54,9 +58,6 @@ private:
     // HELLO, however long the HELLO took. Both cross several times in 3 s at 25Hz.
     static constexpr uint32_t kConfirmWindow = 3000;
     uint32_t lastGood_ = 0, lastStart_ = 0;
-    // TX: a probe is due but its key pair is still being computed. It stays due,
-    // and the exchange the probe replaces is no longer sent.
-    bool pairWait_ = false;
     // X25519 work per loop: about 0.2 ms, one ladder step at a time (one step takes
     // about that long on ESP8285 at 160 MHz, a fraction of it on ESP32).
     static constexpr uint16_t kSliceOps = 10;

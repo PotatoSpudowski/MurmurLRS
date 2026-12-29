@@ -25,6 +25,9 @@ public:
     // From receive(), Busy means a valid message waits for that computation.
     // Results are bit flags; reset data counters ONLY on Activated.
     uint8_t start(uint8_t out[MessageSize]);
+    // TX abandons a pending handshake (e.g. a cancelled probe), erasing its
+    // ephemeral state while keeping the active traffic keys.
+    void cancel();
     uint8_t receive(const uint8_t *message, size_t length, uint8_t out[MessageSize]);
     // For a message from MurmurSessionFrames: fills the transcript bytes the
     // wire omits (the receiver's own public keys) before the usual checks.

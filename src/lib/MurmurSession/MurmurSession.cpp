@@ -210,6 +210,11 @@ uint8_t MurmurSession::start(uint8_t out[MessageSize])
     return Send;
 }
 
+void MurmurSession::cancel()
+{
+    if (isTx_) dropExchange();
+}
+
 bool MurmurSession::retry(uint8_t out[MessageSize]) const
 {
     if (phase_ == HelloSent) message(Hello, pending_, out);

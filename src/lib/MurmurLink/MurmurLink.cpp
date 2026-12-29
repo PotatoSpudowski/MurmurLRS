@@ -100,7 +100,7 @@ void ICACHE_RAM_ATTR MurmurLink::requestRestart()
 
 void MurmurLink::poll(uint32_t now)
 {
-    bool restart, ready, probing, lost, stray;
+    bool restart, ready, probing, lost, stray, cancelProbe = false;
     uint8_t idle;
     {
         MurmurLock lock;
@@ -114,8 +114,11 @@ void MurmurLink::poll(uint32_t now)
         // Authenticated downlink before any REPLY proves the RX still has keys. So does
         // authenticated downlink while a probe waits for its key pair, or when the 10 s
         // retry is due after CONFIRM: the RX is not finishing that exchange.
-        if (healthy_ && (pairWait_ || (probing_ && (outgoing_[1] == 1 || now - lastStart_ >= 10000))))
-            probing_ = output_ = pairWait_ = false;
+        if (healthy_ && (start_ == Start::Probing || (probing_ && (outgoing_[1] == 1 || now - lastStart_ >= 10000)))) {
+            probing_ = output_ = false;
+            start_ = Start::Started;
+            cancelProbe = true;
+        }
         probing = probing_;
         // Only idle envelopes after our CONFIRM: the RX lost the handshake (rebooted)
         // and can never answer it. Start over now instead of after the 10 s retry.
@@ -125,6 +128,7 @@ void MurmurLink::poll(uint32_t now)
         lost = tx_ && output_ && outgoing_[1] == 3 && // 3: CONFIRM
                (idleRun_ >= kLostIdleRun || strayRun_ >= kLostStrayRun);
     }
+    if (cancelProbe) session_.cancel();
     uint8_t out[MurmurSession::MessageSize];
     // Telemetry loss alone keeps the session, like stock ELRS keeps sending RC.
     // Idle envelopes (a keyless RX, e.g. after a reboot) with no authenticated
@@ -133,33 +137,51 @@ void MurmurLink::poll(uint32_t now)
     // An RX busy with an exchange we are not part of sends no idle envelopes, so its
     // messages start a probe too.
     const bool probe = ready && (idle || stray) && now - lastGood_ >= 1000 &&
-                       (pairWait_ || !probing || lost || now - lastStart_ >= 10000) &&
+                       (start_ == Start::Probing || !probing || lost || now - lastStart_ >= 10000) &&
                        (!noEntropy_ || now - lastStart_ >= 10000);
-    if (tx_ && (!started_ || restart || probe || (!ready && (lost || now - lastStart_ >= 10000)))) {
+    // After Busy, work() advances the pair below. Re-entering start() just
+    // drops the same exchange again. An explicit restart still takes priority.
+    const bool waiting = (start_ == Start::Starting || start_ == Start::Probing) && session_.busy();
+    const bool due = start_ == Start::Boot || start_ == Start::Starting || probe || (!ready && (lost || now - lastStart_ >= 10000));
+    if (tx_ && (restart || (due && !waiting))) {
         const uint8_t result = session_.start(out);
         const bool busy = result & MurmurSession::Busy, sent = result & MurmurSession::Send;
         // Busy: the new exchange's key pair is still being computed, a slice per loop
-        // (below), so ask again on the next loop. start() has dropped the previous
+        // (below), so retry once it finishes. start() has dropped the previous
         // exchange: stop sending it, so the RX cannot complete it now. A probe stays
         // due and keeps the keys, RC and probe state meanwhile, so the TLM ratio
         // changes once, when the HELLO goes out.
-        pairWait_ = busy && probe;
+        bool abortProbe = false;
         {
             MurmurLock lock;
+            if (restart_) { restart = true; restart_ = false; }
+            if (goodData_) { lastGood_ = now; goodData_ = false; healthy_ = ready_; }
+            const bool isProbe = probe && !restart;
             output_ = false;
-            if (!pairWait_) {
-                if (!probe) { ready_ = false; invalidate_(); }
+            if (isProbe && healthy_) {
+                probing_ = false;
+                abortProbe = true;
+            } else if (isProbe && busy) {
+                // Keep active keys, RC and current probing_ state while computing the pair.
+            } else {
+                if (!isProbe) {
+                    ready_ = false;
+                    // A sliced start spans many polls. Invalidate once, immediately.
+                    if (start_ != Start::Starting || restart) invalidate_();
+                }
                 // No entropy for a probe: keep the session as it is and retry in 10 s.
-                probing_ = probe && sent;
+                probing_ = isProbe && sent;
             }
+            if (abortProbe) start_ = Start::Started;
+            else if (isProbe && busy) start_ = Start::Probing;
+            else start_ = busy ? Start::Starting : Start::Started;
         }
-        if (!pairWait_) {
-            started_ = !busy;
-            if (!busy) {
-                lastStart_ = now;
-                noEntropy_ = !sent;
-                if (sent) publish(out);
-            }
+        if (abortProbe) {
+            session_.cancel();
+        } else if (!busy) {
+            lastStart_ = now;
+            noEntropy_ = !sent;
+            if (sent) publish(out);
         }
     } else if (restart) {
         MurmurLock lock;
@@ -167,7 +189,19 @@ void MurmurLink::poll(uint32_t now)
     }
 
     session_.tick(now);
-    apply(work(out), out, now);
+    const uint8_t workResult = work(out);
+    if (tx_ && (workResult & MurmurSession::EntropyFailed) &&
+        (start_ == Start::Starting || start_ == Start::Probing)) {
+        {
+            MurmurLock lock;
+            probing_ = false;
+            output_ = false;
+        }
+        start_ = Start::Started;
+        lastStart_ = now;
+        noEntropy_ = true;
+    }
+    apply(workResult, out, now);
 
     // At most one received frame per loop, and therefore at most one HMAC
     // exchange step. An unauthenticated RF flood cannot make an unbounded loop.
@@ -262,7 +296,7 @@ void MurmurLink::apply(uint8_t result, const uint8_t out[MurmurSession::MessageS
             strayRun_ = strayMessages_ = 0;
             lastGood_ = now;
         }
-        pairWait_ = false;
+        start_ = Start::Started;
         clean(up); clean(down);
     }
     if (result & MurmurSession::Send) publish(out);

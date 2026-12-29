@@ -250,7 +250,13 @@ state with every output (see Boot entropy).
   its probe state, while it waits. A probe that starts over has dropped its
   previous exchange, so it stops sending that exchange's messages at once: an
   RX that completed it would switch to keys the TX no longer has. Authenticated
-  downlink while it waits ends the probe.
+  downlink while it waits ends the probe. Cancellation erases the pending
+  exchange's temporary secrets outside the radio lock and allows a new
+  pair to be computed ahead of time. A restart or authenticated packet
+  received during a random draw is checked before publishing the result.
+  If a sliced start fails during background work, the TX waits ten seconds
+  before retrying, just as it does for an immediate entropy failure. A
+  failed probe leaves the active session available.
 - RX repeats READY until authenticated uplink proves the TX received it. Repeated
   confirmations never reinstall keys. HELLO replies are limited to one in 16
   downlink opportunities while the RX has recent authenticated traffic.

@@ -11,10 +11,22 @@ static void txInstall(const uint8_t *u, const uint8_t *d) { ++txInstalls; txKeye
 static void rxInstall(const uint8_t *u, const uint8_t *d) { ++rxInstalls; rxKeyed = true; memcpy(rxUp,u,16); memcpy(rxDown,d,16); }
 static void txInvalidate() { ++txInvalidations; txKeyed = false; }
 static void rxInvalidate() { ++rxInvalidations; rxKeyed = false; }
-struct Random { uint32_t count; bool fail = false; unsigned failed = 0; explicit Random(uint32_t n) : count(n) {} };
+struct Random {
+    MurmurLink *interruptTarget = nullptr;
+    bool restoreDownlink = false;
+    uint32_t count;
+    bool fail = false;
+    unsigned failed = 0;
+    explicit Random(uint32_t n) : count(n) {}
+};
 static bool randomBytes(void *ctx, uint8_t out[16]) {
     auto &r = *static_cast<Random *>(ctx);
     if (r.fail) { ++r.failed; return false; }
+    if (r.interruptTarget) {
+        if (r.restoreDownlink) r.interruptTarget->authenticated();
+        else r.interruptTarget->requestRestart();
+        r.interruptTarget = nullptr;
+    }
     ++r.count;
     memset(out, 0x55, 16);
     for (unsigned i=0; i<4; ++i) out[i] = r.count >> (i*8);
@@ -433,9 +445,13 @@ void test_overflow_and_malformed_frames_are_bounded() {
 void test_counter_exhaustion_requests_fresh_session() {
     Pair p; p.connect();
     uint8_t old[16]; memcpy(old,txUp,16);
+    const unsigned before = txInvalidations;
     p.tx->requestRestart();
     TEST_ASSERT_FALSE(p.tx->ready());
+    p.step();
+    TEST_ASSERT_EQUAL(before + 1,txInvalidations);
     p.connect();
+    TEST_ASSERT_EQUAL(before + 1,txInvalidations);
     TEST_ASSERT_NOT_EQUAL(0,memcmp(old,txUp,16));
 }
 void test_millis_wrap_does_not_break_establishment_or_liveness() {
@@ -472,6 +488,22 @@ void test_periodic_frame_loss_does_not_starve_same_fragment() {
     TEST_ASSERT_TRUE(p.tx->ready()); TEST_ASSERT_TRUE(p.rx->ready());
 }
 
+// A restart during a sliced start must invalidate immediately even while
+// start() is waiting for the current computation to finish.
+void test_restart_during_sliced_start() {
+    Pair p;
+    p.tx->setWorkPerPoll(10);
+    for (unsigned i=0;i<20;++i) p.step();
+    TEST_ASSERT_EQUAL(1,txInvalidations);
+    p.tx->requestRestart();
+    p.step();
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+    TEST_ASSERT_FALSE(p.tx->ready());
+    p.connect();
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+
 // On a device each loop gets a time slice of X25519 work. Here each 10 ms step gets
 // one ladder step, far less than a real loop: the link still pairs, and after an RX
 // reboot the TX keeps its keys and RC until the new exchange completes.
@@ -483,6 +515,7 @@ void test_sliced_key_exchange_pairs_and_rekeys() {
         p.step();
         TEST_ASSERT_LESS_THAN(1500,++steps); // four scalar multiplications, two at a time
     }
+    TEST_ASSERT_EQUAL(1,txInvalidations);
     TEST_ASSERT_GREATER_THAN(400,steps); // the slicing did hold it back
     for (unsigned i=0;i<400;++i) p.step(); // the TX's next key pair, computed ahead
     uint8_t old[16]; memcpy(old,txUp,16);
@@ -504,7 +537,8 @@ void test_sliced_key_exchange_pairs_and_rekeys() {
 // The TX probes, the RX answers, and the TX's CONFIRM does not reach the RX. Only
 // idle envelopes follow (forged ones, here), so the TX starts over: it drops that
 // exchange and computes a new key pair, about 300 polls at this work rate.
-static void restartProbeAfterConfirm(Pair &p) {
+enum class DuringProbe { Normal, RepeatPair, Restart, Authenticate };
+static void restartProbeAfterConfirm(Pair &p, DuringProbe event = DuringProbe::Normal) {
     p.connect();
     p.tx->setWorkPerPoll(10);
     for (unsigned i=0;i<400;++i) p.step(); // the TX's next key pair, computed ahead
@@ -522,7 +556,68 @@ static void restartProbeAfterConfirm(Pair &p) {
         if (p.rx->takeFrame(f)) p.tx->receive(f);
     }
     TEST_ASSERT_TRUE(confirm);
-    for (unsigned i=0;i<20;++i) { uint8_t f[6]; p.tx->receive(idle); p.tx->poll(p.time += 10); p.tx->takeFrame(f); }
+    if (event == DuringProbe::RepeatPair) p.a.count = 100; // repeat the installed pair, detected after sliced work
+    const bool interrupt = event == DuringProbe::Restart || event == DuringProbe::Authenticate;
+    if (interrupt) {
+        p.a.interruptTarget = p.tx.get();
+        p.a.restoreDownlink = event == DuringProbe::Authenticate;
+    }
+    for (unsigned i=0; i<20; ++i) {
+        uint8_t f[6];
+        p.tx->receive(idle);
+        p.tx->poll(p.time += 10);
+        // Observe the interrupted poll before another poll can handle the restart.
+        if (interrupt && !p.a.interruptTarget) return;
+        p.tx->takeFrame(f);
+    }
+}
+void test_sliced_failure_backs_off_during_probe_and_restart() {
+    Pair p; restartProbeAfterConfirm(p, DuringProbe::RepeatPair);
+    for (unsigned i=0; i<1500; ++i) p.tx->poll(++p.time);
+    TEST_ASSERT_EQUAL(102, p.a.count);
+    TEST_ASSERT_TRUE(txKeyed && p.tx->ready());
+    p.a.count = 100;
+    p.tx->requestRestart();
+    for (unsigned i=0; i<1500; ++i) p.tx->poll(++p.time);
+    TEST_ASSERT_FALSE(txKeyed);
+    TEST_ASSERT_EQUAL(102, p.a.count);
+    p.time += 10000;
+    p.connect();
+}
+void test_restart_during_probe_random_draw() {
+    Pair p; restartProbeAfterConfirm(p, DuringProbe::Restart);
+    TEST_ASSERT_NULL(p.a.interruptTarget);
+    TEST_ASSERT_FALSE(txKeyed);
+    TEST_ASSERT_EQUAL(2, txInvalidations);
+    p.connect();
+    TEST_ASSERT_EQUAL(2, txInvalidations);
+}
+void test_downlink_during_probe_random_draw() {
+    Pair p; restartProbeAfterConfirm(p, DuringProbe::Authenticate);
+    TEST_ASSERT_NULL(p.a.interruptTarget);
+    TEST_ASSERT_TRUE(txKeyed && p.tx->ready());
+    TEST_ASSERT_EQUAL(1, txInvalidations);
+    uint8_t f[6];
+    TEST_ASSERT_FALSE(p.tx->takeFrame(f));
+}
+void test_cancelled_probe_allows_precomputation() {
+    Pair p; p.connect();
+    p.tx->setWorkPerPoll(10);
+    for (unsigned i=0; i<400; ++i) p.step();
+    p.tx->poll(p.time);
+    const uint8_t idle[6] = {15};
+    p.tx->receive(idle);
+    p.tx->poll(p.time += 1100);
+    TEST_ASSERT_FALSE(p.tx->ready());
+    for (unsigned i=0; i<400; ++i) {
+        p.tx->authenticated();
+        p.tx->poll(++p.time);
+    }
+    TEST_ASSERT_TRUE(p.tx->ready() && txKeyed);
+    p.tx->requestRestart();
+    p.tx->poll(++p.time);
+    uint8_t frame[6];
+    TEST_ASSERT_TRUE(p.tx->takeFrame(frame));
 }
 // While the new key pair is computed, the TX must not keep sending the CONFIRM of
 // the exchange it dropped: a live RX that completed it would switch to keys the TX
@@ -736,7 +831,12 @@ int main() {
     RUN_TEST(test_millis_wrap_does_not_break_establishment_or_liveness);
     RUN_TEST(test_fragments_do_not_count_as_authenticated_data);
     RUN_TEST(test_periodic_frame_loss_does_not_starve_same_fragment);
+    RUN_TEST(test_restart_during_sliced_start);
     RUN_TEST(test_sliced_key_exchange_pairs_and_rekeys);
+    RUN_TEST(test_sliced_failure_backs_off_during_probe_and_restart);
+    RUN_TEST(test_restart_during_probe_random_draw);
+    RUN_TEST(test_cancelled_probe_allows_precomputation);
+    RUN_TEST(test_downlink_during_probe_random_draw);
     RUN_TEST(test_restarted_probe_stops_sending_dropped_exchange);
     RUN_TEST(test_good_downlink_during_pair_wait_ends_probe);
     RUN_TEST(test_late_reply_finishes_before_retry);
