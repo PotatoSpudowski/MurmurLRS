@@ -50,6 +50,9 @@ RX_MODEL  += $(shell sed -n 's/.*murmurHeardWait = \([0-9]*\);.*/-DSIM_RX_HEARD_
 RX_MODEL  += $(shell grep -q 'handshakeHeard = MurmurPoll' $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_HANDSHAKE_COUNTS)
 RX_MODEL  += $(shell grep -q 'handshakeHeard == MurmurLink::Message' $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_FRAGMENTS_COUNT)
 
+# Whether receivers with the same phrase have IDs and leave each other telemetry slots
+RX_MODEL  += $(shell grep -q MurmurReceiverId $(SRC)/src/rx_main.cpp 2>/dev/null && echo -DSIM_RX_ID)
+
 all: $(BUILD)/linksim $(ENDPOINTS) $(BUILD)/reconnect
 
 # Recheck the environment on each invocation. write_key_header preserves the

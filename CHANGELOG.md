@@ -7,6 +7,10 @@ All notable changes to MurmurLRS are documented here.
 **Upgrade the transmitter and receiver together.** The version 2 handshake is incompatible with v0.11.0 and earlier releases. Roll back both endpoints together if needed.
 
 - Add forward secrecy ([#14](https://github.com/PotatoSpudowski/MurmurLRS/issues/14)). Each session's keys come from an ephemeral X25519 key exchange, authenticated with the binding-phrase key and combined with it. Both ends erase the ephemeral secrets once the session starts, so a binding phrase learned later does not decrypt recorded traffic. The handshake grows from 22 to 29 packets before retries.
+- Fix a second receiver that took control away from the first one. When another aircraft with the same binding phrase was switched on near the transmitter, the link moved to it within seconds, and the aircraft in the air lost control for good. Now every receiver with the phrase gets the sticks, as in ExpressLRS, and one of them at a time sends telemetry. Switch on only the aircraft that you fly, or give them different Model Match numbers: they all react to the sticks and to the arm switch.
+- Fix two receivers that blocked each other's handshake for good when the transmitter heard both equally well.
+- Fix a receiver that never got control again after a transmitter restart when it was not the one selected in a team race.
+- Shorten receiver restarts at fast packet rates. Control comes back 0.2 to 0.3 s earlier on average at 200 Hz and 0.4 to 0.8 s earlier at 333 Hz.
 - Fix handshake states in which the transmitter could wait without limit for a receiver that was already in another key exchange. It now starts a new handshake.
 - Fix a reconnect that could take up to 2.2 s longer than in v0.11.0: one stray handshake message no longer makes the transmitter drop a key exchange that is about to finish.
 - Fix packet rate changes that a receiver on a weak link missed. The transmitter announces a change with more SYNC packets (10 instead of 3 at 200 Hz), then sends SYNC on the new rate until the receiver answers.
@@ -23,6 +27,7 @@ All notable changes to MurmurLRS are documented here.
 - Fix receiver restarts that took too long on a very weak link and at slow packet rates. Parts of a handshake now keep the receiver on its new connection too, not only whole messages. With half of the packets lost, control comes back 1.5 s earlier on average at 50 Hz, and in a deep fade 1.7 s earlier at 200 Hz.
 - Fix control that could stay away for good after the handset had sent nothing to the transmitter module for 1 to 2 s. The module went on counting packets but stopped changing channels, and the receiver did not notice. The module now stays in step with the receiver. The same could happen when the pilot undid a packet rate change that the receiver had missed. ExpressLRS has both bugs.
 - Shorten handshakes on a weak link. Each end now tells the other which parts of a message have come in, and only the rest is sent again. At 200 Hz with half of the packets lost, control comes back 0.7 s earlier on average after a receiver restart and 0.5 s earlier after a transmitter restart. In a deep fade both take about 2 s less.
+- Shorten the search of a receiver that restarted while the signal was gone. It looks at the packet rate that worked last again and again, instead of once in each round through all rates. At 200 Hz Full, control comes back about 3 s after the signal instead of 12 s. Finding a transmitter on another rate takes 1 to 2 s longer.
 
 ## v0.11.0 (2026-12-23)
 

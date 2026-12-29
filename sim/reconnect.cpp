@@ -1,8 +1,8 @@
 // Reconnect test for the session handshake. Random loss, restarts and noise hit a
 // transmitter and a receiver MurmurLink (the real src/lib/MurmurLink and MurmurSession
 // code) on a simulated slot loop. Then the radio is clean, and control must come back by
-// itself within --limit seconds. It also checks that neither side installs the same
-// traffic key twice.
+// itself within --limit seconds. It also checks that neither side installs a key
+// for its own packets twice.
 //
 //   reconnect FIRST COUNT [--profile natural|noise] [--limit S] [--each] [--trace]
 //
@@ -36,18 +36,21 @@ static Side S[2]; // 0: TX, 1: RX
 static bool trace_;
 static double now_s;
 
-template <int W> static void install(const uint8_t *u, const uint8_t *d)
+template <int W> static void install(const uint8_t *u, const uint8_t *d, uint32_t)
 {
     Side &s = S[W];
-    memcpy(s.up.data(), u, 16);
-    memcpy(s.down.data(), d, 16);
+    // Each end must send with a fresh key, including across reboots. The RX can get the TX's key again.
+    if (u) {
+        memcpy(s.up.data(), u, 16);
+        if (!W && !s.seen.insert(s.up).second) s.dup = true;
+    }
+    if (d) {
+        memcpy(s.down.data(), d, 16);
+        if (!s.seen.insert(s.down).second) s.dup = true;
+    }
     s.keyed = true;
-    s.acquire = 0;
-    // A key must be fresh in either direction, including across reboots.
-    const bool freshUp = s.seen.insert(s.up).second;
-    const bool freshDown = s.seen.insert(s.down).second;
-    if (!freshUp || !freshDown) s.dup = true;
-    if (trace_) printf("%9.3f %s installs %02x%02x\n", now_s, W ? "RX" : "TX", u[0], u[1]);
+    if (W ? !!u : !!d) s.acquire = 0;
+    if (trace_) printf("%9.3f %s installs%s%s\n", now_s, W ? "RX" : "TX", u ? " up" : "", d ? " down" : "");
 }
 
 template <int W> static void invalidate()
@@ -55,6 +58,9 @@ template <int W> static void invalidate()
     if (trace_ && S[W].keyed) printf("%9.3f %s drops its keys\n", now_s, W ? "RX" : "TX");
     S[W].keyed = false;
 }
+
+// The receiver's ID
+static const uint16_t rxId = 0x1234;
 
 struct Entropy { uint64_t n; };
 static bool randomBytes(void *c, uint8_t out[16])
@@ -75,9 +81,28 @@ static bool randomBytes(void *c, uint8_t out[16])
 template <class L> static auto setWork(L &l, int work, int) -> decltype(l.setWorkPerPoll(work), void()) { l.setWorkPerPoll(work); }
 template <class L> static void setWork(L &, int, long) {}
 
-// Neither do they say in an idle envelope which fragments have come in.
-template <class L> static auto idleFrame(L &l, uint8_t *f, int) -> decltype(l.idleFrame(f)) { l.idleFrame(f); }
-template <class L> static void idleFrame(L &, uint8_t *f, long) { f[0] = 15; }
+// The baseline can be a tree with separate keys for each receiver: no receiver ID, no free telemetry slots, always
+// both keys at once.
+template <int W> static void installBoth(const uint8_t *u, const uint8_t *d) { install<W>(u, d, 0); }
+template <class L> static auto newLink(int w, void *c, int)
+    -> decltype(new L(false, master, randomBytes, c, install<1>, invalidate<1>, rxId))
+{
+    return w ? new L(false, master, randomBytes, c, install<1>, invalidate<1>, rxId)
+             : new L(true, master, randomBytes, c, install<0>, invalidate<0>);
+}
+template <class L> static L *newLink(int w, void *c, long)
+{
+    return w ? new L(false, master, randomBytes, c, installBoth<1>, invalidate<1>)
+             : new L(true, master, randomBytes, c, installBoth<0>, invalidate<0>);
+}
+template <class L> static auto usesSlot(L &l, uint8_t slot, bool many, int) -> decltype(l.useSlot(slot, many)) { return l.useSlot(slot, many); }
+template <class L> static bool usesSlot(L &, uint8_t, bool, long) { return true; }
+template <class L> static auto busy(const L &l, int) -> decltype(l.busy()) { return l.busy(); }
+template <class L> static bool busy(const L &l, long) { return !l.ready(); }
+template <class L> static auto sendsData(const L &l, bool, int) -> decltype(l.sendsData()) { return l.sendsData(); }
+template <class L> static bool sendsData(const L &, bool keyed, long) { return keyed; }
+template <class L> static auto idleFrame(const L &l, uint8_t *f, int) -> decltype(l.idleFrame(f)) { l.idleFrame(f); }
+template <class L> static void idleFrame(const L &, uint8_t *f, long) { f[0] = 15; }
 
 enum { LossUp, LossDn, RebootRx, RebootTx, Junk };
 static const char *names[] = {"loss up", "loss down", "reboot rx", "reboot tx", "noise"};
@@ -110,8 +135,7 @@ static Result run(uint64_t seed, double limit, bool noise)
     auto boot = [&](int w) {
         S[w].keyed = false;
         S[w].acquire = 0;
-        link[w].reset(w ? new MurmurLink(false, master, randomBytes, &ent[1], install<1>, invalidate<1>)
-                        : new MurmurLink(true, master, randomBytes, &ent[0], install<0>, invalidate<0>));
+        link[w].reset(newLink<MurmurLink>(w, &ent[w], 0));
         setWork(*link[w], work[w], 0);
     };
     boot(0);
@@ -191,12 +215,16 @@ static Result run(uint64_t seed, double limit, bool noise)
         }
         seenType = 0;
         // One transmission per slot: the TX, or the RX in its telemetry slot.
-        const int period = link[0]->ready() ? tlm : 2;
+        const int period = busy(*link[0], 0) ? 2 : tlm;
         const int w = slotNo % period == period - 1; // 0: uplink
         Frame f;
         f.fill(0);
+        if (w) {
+            usesSlot(*link[0], slotNo / period, period == 2, 0);
+            if (!usesSlot(*link[1], slotNo / period, period == 2, 0)) continue;
+        }
         const bool session = link[w]->takeFrame(f.data());
-        const bool data = !session && S[w].keyed;
+        const bool data = !session && sendsData(*link[w], S[w].keyed, 0);
         if (!session && !data) idleFrame(*link[w], f.data(), 0);
         if (session) {
             if ((f[0] & 15) == 0) { lastType[w] = f[2]; lastId[w] = f[0] >> 4; }
@@ -216,7 +244,7 @@ static Result run(uint64_t seed, double limit, bool noise)
                 } else if (!w) okRun = 0;
             } else {
                 link[!w]->receive(f.data());
-                if (!w) okRun = 0;
+                if (!w && (f[0] & 15) != 15) okRun = 0; // a single envelope takes no control away
             }
         } else if (!w) okRun = 0;
         // Noise that passes the packet check; half of it carries the message ID on the air.

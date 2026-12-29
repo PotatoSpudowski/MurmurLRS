@@ -35,13 +35,20 @@ static uint8_t drain(S &s, uint8_t out[N] = nullptr) {
     TEST_ASSERT_FALSE(s.busy());
     return result;
 }
+// The TX answers a REPLY as soon as it has computed the shared secret, with a new key for its packets. The RX takes
+// that one.
+static constexpr uint8_t kConfirms = S::Send | S::NewUplink, kInstalls = S::Send | S::Activated | S::NewUplink;
+static uint8_t answer(S &tx, const uint8_t reply[N], uint8_t confirm[N]) {
+    TEST_ASSERT_EQUAL(S::Busy, tx.receive(reply, N, confirm));
+    return drain(tx, confirm);
+}
 // A TX start: a new exchange needs a new key pair, so start() can first be Busy.
-static void startTx(S &tx, uint8_t hello[N]) {
+static void startTx(S &tx, uint8_t hello[N], uint16_t to = 0) {
     drain(tx);
-    uint8_t result = tx.start(hello);
+    uint8_t result = tx.start(hello, to);
     if (result == S::Busy) {
         drain(tx);
-        result = tx.start(hello);
+        result = tx.start(hello, to);
     }
     TEST_ASSERT_EQUAL(S::Send, result);
 }
@@ -54,9 +61,9 @@ struct Pair {
         settle();
         TEST_ASSERT_EQUAL(S::Send, tx.start(hello));
         TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, N, reply));
-        TEST_ASSERT_EQUAL(S::Send, tx.receive(reply, N, confirm));
+        TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
         settle();
-        TEST_ASSERT_EQUAL(S::Send | S::Activated, rx.receive(confirm, N, ready));
+        TEST_ASSERT_EQUAL(kInstalls, rx.receive(confirm, N, ready));
         TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, hello));
         settle();
     }
@@ -189,11 +196,11 @@ void test_key_agreement_and_confirmation() {
     p.settle();
     p.tx.start(p.hello);
     p.rx.receive(p.hello, N, p.reply);
-    p.tx.receive(p.reply, N, p.confirm);
+    answer(p.tx, p.reply, p.confirm);
     p.settle();
     TEST_ASSERT_FALSE(p.tx.active());
     TEST_ASSERT_FALSE(p.rx.active());
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receive(p.confirm, N, p.ready));
+    TEST_ASSERT_EQUAL(kInstalls, p.rx.receive(p.confirm, N, p.ready));
     TEST_ASSERT_FALSE(p.tx.active());
     TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, p.hello));
     checkKeys(p.tx, p.rx);
@@ -205,30 +212,33 @@ void test_independent_python_wire_and_key_vectors() {
     p.settle();
     p.tx.start(p.hello);
     checkHex("02012eba966e388740676ed10c1eb84bdfea0d3e67578fd2ef31d0757d98af8e6f32"
-             "0000000000000000000000000000000000000000000000000000000000000000"
-             "00000000a75bd1a3dd71770ff2b8309814059607", p.hello, N);
+             "00000000000000000000000000000000000000000000000000000000000000000000"
+             "000000163ab8861d9863b37ea57327dc259533000000000000000000000000000000"
+             "000000000000", p.hello, N);
     p.rx.receive(p.hello, N, p.reply);
     checkHex("02022eba966e388740676ed10c1eb84bdfea0d3e67578fd2ef31d0757d98af8e6f32"
-             "90ad5230460619cdfe01fd4280ee94dd876b6ab88f54e68d41d893d431e8ab74"
-             "0100000064d32b353430956b8f9dc1b18995b60c", p.reply, N);
-    p.tx.receive(p.reply, N, p.confirm);
+             "90ad5230460619cdfe01fd4280ee94dd876b6ab88f54e68d41d893d431e8ab740500"
+             "000000aa0b9bbc8d07930de91237e95f7ec12a000000000000000000000000000000"
+             "000000000000", p.reply, N);
+    answer(p.tx, p.reply, p.confirm);
     checkHex("02032eba966e388740676ed10c1eb84bdfea0d3e67578fd2ef31d0757d98af8e6f32"
-             "90ad5230460619cdfe01fd4280ee94dd876b6ab88f54e68d41d893d431e8ab74"
-             "01000000b9bb9127d7cde785a51e3cbca88d1b35", p.confirm, N);
+             "90ad5230460619cdfe01fd4280ee94dd876b6ab88f54e68d41d893d431e8ab740500"
+             "000000885a92e8cf3f5d249fa6ecab62036b9f000000000000000000000000000000"
+             "000000000000", p.confirm, N);
     p.settle();
     p.rx.receive(p.confirm, N, p.ready);
     p.tx.receive(p.ready, N, p.hello);
     p.tx.getKeys(up, down);
-    checkHex("e1217adbcfbb2adee1c7cb517b5232df", up, 16);
-    checkHex("3f931e3d4cab1a7540c93613d1935b4e", down, 16);
+    checkHex("0d9220a50779657b6de2fd6f706b0db0", up, 16);
+    checkHex("03aaab5d6e1f73da6f53927e8edaf03c", down, 16);
     // A recording plus the PSK is not enough: the same derivation without the
     // X25519 secret gives other keys.
-    uint8_t salt[68], pskOnly[32];
-    memcpy(salt, p.reply + 2, 68);
+    uint8_t salt[69], pskOnly[32];
+    memcpy(salt, p.reply + 2, 69);
     static const char upDomain[] = "MurmurLRS/session-key/v2/uplink";
-    murmur_hkdf_sha256_32(salt, 68, master, 16,
+    murmur_hkdf_sha256_32(salt, 69, master, 16,
         reinterpret_cast<const uint8_t *>(upDomain), sizeof(upDomain) - 1, pskOnly);
-    checkHex("b6e4275302d3ede759b18a0733885d41", pskOnly, 16);
+    checkHex("afa32285b31fcc3f6df84214b3c82a23", pskOnly, 16);
     TEST_ASSERT_NOT_EQUAL(0, memcmp(pskOnly, up, 16));
 }
 
@@ -237,19 +247,20 @@ void test_all_message_bytes_authenticated() {
     p.settle();
     p.tx.start(p.hello);
     uint8_t altered[N], out[N];
-    for (unsigned i=0; i<N; ++i) {
+    // The last bytes are zeros that never go on the wire, except in CONFIRM and GRANT
+    for (unsigned i=0; i<87; ++i) {
         memcpy(altered, p.hello, N); altered[i] ^= 1;
         TEST_ASSERT_EQUAL(S::Ignored, p.rx.receive(altered, N, out));
     }
     TEST_ASSERT_EQUAL(S::Ignored, p.rx.receive(p.hello, N - 1, out));
     TEST_ASSERT_EQUAL(S::Ignored, p.rx.receive(p.hello, N + 1, out));
     p.rx.receive(p.hello, N, p.reply);
-    for (unsigned i=0; i<N; ++i) {
+    for (unsigned i=0; i<87; ++i) {
         memcpy(altered, p.reply, N); altered[i] ^= 1;
         TEST_ASSERT_EQUAL(S::Ignored, p.tx.receive(altered, N, out));
     }
     TEST_ASSERT_FALSE(p.tx.active());
-    p.tx.receive(p.reply, N, p.confirm);
+    answer(p.tx, p.reply, p.confirm);
     p.settle();
     for (unsigned i=0; i<N; ++i) {
         memcpy(altered, p.confirm, N); altered[i] ^= 1;
@@ -257,11 +268,24 @@ void test_all_message_bytes_authenticated() {
     }
     TEST_ASSERT_FALSE(p.rx.active());
     p.rx.receive(p.confirm, N, p.ready);
-    for (unsigned i=0; i<N; ++i) {
+    for (unsigned i=0; i<87; ++i) {
         memcpy(altered, p.ready, N); altered[i] ^= 1;
         TEST_ASSERT_EQUAL(S::Ignored, p.tx.receive(altered, N, out));
     }
     TEST_ASSERT_FALSE(p.tx.active());
+    p.tx.receive(p.ready, N, out);
+    p.settle();
+    p.tx.start(p.hello);
+    p.rx.receive(p.hello, N, p.reply);
+    p.tx.offer(1234, S::Mute, false);
+    answer(p.tx, p.reply, p.confirm);
+    p.settle();
+    TEST_ASSERT_EQUAL_UINT8(5, p.confirm[1]); // GRANT
+    for (unsigned i=0; i<N; ++i) {
+        memcpy(altered, p.confirm, N); altered[i] ^= 1;
+        TEST_ASSERT_EQUAL(S::Ignored, p.rx.receive(altered, N, out));
+    }
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receive(p.confirm, N, out));
 }
 void test_wrong_key_and_reflection() {
     Pair p;
@@ -287,7 +311,7 @@ void test_loss_retry_and_duplicate_activation() {
     TEST_ASSERT_EQUAL(S::Send, p.rx.receive(p.hello, N, out));
     TEST_ASSERT_EQUAL_UINT8_ARRAY(p.reply, out, N);
     TEST_ASSERT_EQUAL_UINT(2, p.rr.calls);
-    p.tx.receive(p.reply, N, p.confirm);
+    answer(p.tx, p.reply, p.confirm);
     TEST_ASSERT_EQUAL(S::Send, p.tx.receive(p.reply, N, out));
     TEST_ASSERT_EQUAL_UINT8_ARRAY(p.confirm, out, N);
     TEST_ASSERT_TRUE(p.tx.retry(out));
@@ -313,7 +337,7 @@ void test_both_restart_directions_change_keys() {
     drain(newRx);
     p.tx.start(p.hello);
     newRx.receive(p.hello, N, p.reply);
-    p.tx.receive(p.reply, N, p.confirm);
+    answer(p.tx, p.reply, p.confirm);
     drain(newRx); drain(p.tx);
     newRx.receive(p.confirm, N, p.ready);
     p.tx.receive(p.ready, N, out);
@@ -326,7 +350,7 @@ void test_both_restart_directions_change_keys() {
     drain(newTx); drain(newRx);
     newTx.start(p.hello);
     newRx.receive(p.hello, N, p.reply);
-    newTx.receive(p.reply, N, p.confirm);
+    answer(newTx, p.reply, p.confirm);
     drain(newRx); drain(newTx);
     newRx.receive(p.confirm, N, p.ready);
     newTx.receive(p.ready, N, out);
@@ -362,9 +386,9 @@ void test_rekey_keeps_active_keys_until_confirmation() {
     TEST_ASSERT_EQUAL_UINT8_ARRAY(before, after, 16);
     // Delayed confirmation of the previous exchange cannot cancel the new one.
     TEST_ASSERT_EQUAL(S::Send, p.rx.receive(oldConfirm, N, out));
-    p.tx.receive(p.reply, N, p.confirm);
+    answer(p.tx, p.reply, p.confirm);
     p.settle();
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receive(p.confirm, N, p.ready));
+    TEST_ASSERT_EQUAL(kInstalls, p.rx.receive(p.confirm, N, p.ready));
     TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, out));
     checkKeys(p.tx, p.rx);
     p.tx.getKeys(after, down);
@@ -389,9 +413,9 @@ void test_entropy_failure_is_closed_and_preserves_active_session() {
     TEST_ASSERT_EQUAL(S::Send, p.tx.start(p.hello));
     p.rr.fail = true;
     p.rx.receive(p.hello, N, out); // answered with the RX pair computed ahead
-    p.tx.receive(out, N, p.confirm);
+    answer(p.tx, out, p.confirm);
     p.settle();
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receive(p.confirm, N, p.ready));
+    TEST_ASSERT_EQUAL(kInstalls, p.rx.receive(p.confirm, N, p.ready));
     TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, out));
     // The next RX key pair cannot be drawn: HELLOs stay unanswered, keys stay.
     drain(p.rx);
@@ -437,9 +461,9 @@ void test_ephemeral_secrets_erased() {
     startTx(tx, hello);
     drain(rx);
     TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, N, reply));
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(reply, N, confirm));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
     drain(tx); drain(rx);
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, rx.receive(confirm, N, ready));
+    TEST_ASSERT_EQUAL(kInstalls, rx.receive(confirm, N, ready));
     TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
     TEST_ASSERT_EQUAL(2, tr.count);
     TEST_ASSERT_EQUAL(2, rr.count);
@@ -512,21 +536,28 @@ void test_hello_waits_for_the_rx_key_pair() {
     drain(p.rx);
     TEST_ASSERT_EQUAL(S::Send, p.rx.receive(p.hello, N, p.reply));
 }
-// A CONFIRM or READY that arrives before the shared secret is computed waits for
-// it: finishing the computation activates the exchange.
+// The TX's answer to a REPLY waits for the shared secret. So does the RX, if a CONFIRM comes in earlier: finishing the
+// computation activates the exchange.
 void test_confirmation_waits_for_the_shared_secret() {
     Pair p; uint8_t out[N];
     p.settle();
     p.tx.start(p.hello);
     p.rx.receive(p.hello, N, p.reply);
-    p.tx.receive(p.reply, N, p.confirm);
+    TEST_ASSERT_FALSE(p.tx.answers());
+    TEST_ASSERT_EQUAL(S::Busy, p.tx.receive(p.reply, N, out));
+    TEST_ASSERT_EQUAL(S::Busy, p.tx.receive(p.reply, N, out));
+    TEST_ASSERT_TRUE(p.tx.answers());
+    TEST_ASSERT_EQUAL(S::Ignored, p.tx.work(1000, out));
+    TEST_ASSERT_EQUAL(kConfirms, drain(p.tx, p.confirm));
+    TEST_ASSERT_FALSE(p.tx.answers());
+    TEST_ASSERT_EQUAL(S::Send, p.tx.receive(p.reply, N, out)); // repeats re-send CONFIRM
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(p.confirm, out, N);
     TEST_ASSERT_EQUAL(S::Busy, p.rx.receive(p.confirm, N, out));
     TEST_ASSERT_EQUAL(S::Busy, p.rx.receive(p.confirm, N, out));
     TEST_ASSERT_FALSE(p.rx.active());
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, drain(p.rx, p.ready));
-    TEST_ASSERT_EQUAL(S::Busy, p.tx.receive(p.ready, N, out));
+    TEST_ASSERT_EQUAL(kInstalls, drain(p.rx, p.ready));
     TEST_ASSERT_FALSE(p.tx.active());
-    TEST_ASSERT_EQUAL(S::Activated, drain(p.tx));
+    TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, out));
     checkKeys(p.tx, p.rx);
     TEST_ASSERT_EQUAL(S::Send, p.rx.receive(p.confirm, N, out)); // repeats re-send READY
     TEST_ASSERT_EQUAL_UINT8_ARRAY(p.ready, out, N);
@@ -542,9 +573,9 @@ void test_every_exchange_uses_new_key_pairs() {
         p.rx.receive(p.hello, N, p.reply);
         TEST_ASSERT_NOT_EQUAL(0, memcmp(p.reply + 34, firstReply + 34, 32));
         memcpy(firstReply, p.reply, N);
-        p.tx.receive(p.reply, N, p.confirm);
+        answer(p.tx, p.reply, p.confirm);
         p.settle();
-        TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receive(p.confirm, N, p.ready));
+        TEST_ASSERT_EQUAL(kInstalls, p.rx.receive(p.confirm, N, p.ready));
         TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, out));
         checkKeys(p.tx, p.rx);
         p.settle();
@@ -563,9 +594,9 @@ void test_rx_answers_hellos_with_one_key_pair_until_an_exchange_completes() {
         TEST_ASSERT_EQUAL_UINT8_ARRAY(replies[0] + 34, replies[i] + 34, 32);
     }
     TEST_ASSERT_EQUAL_UINT(2, rr.calls);
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(replies[3], N, confirm));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, replies[3], confirm));
     drain(tx); drain(rx);
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, rx.receive(confirm, N, ready));
+    TEST_ASSERT_EQUAL(kInstalls, rx.receive(confirm, N, ready));
     TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
     drain(rx);
     TEST_ASSERT_EQUAL_UINT(4, rr.calls); // a new pair after the exchange
@@ -578,7 +609,7 @@ void test_replayed_hellos_cannot_stall_a_confirmed_exchange() {
     startTx(p.tx, p.hello);
     drain(p.rx);
     p.rx.receive(p.hello, N, p.reply);
-    p.tx.receive(p.reply, N, p.confirm);
+    answer(p.tx, p.reply, p.confirm);
     drain(p.tx);
     TEST_ASSERT_EQUAL(S::Busy, p.rx.receive(p.confirm, N, out));
     unsigned slices = 0;
@@ -589,7 +620,7 @@ void test_replayed_hellos_cannot_stall_a_confirmed_exchange() {
         result = p.rx.work(10, p.ready);
         TEST_ASSERT_LESS_THAN(400, ++slices);
     }
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, result);
+    TEST_ASSERT_EQUAL(kInstalls, result);
     TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, out));
     checkKeys(p.tx, p.rx);
 }
@@ -606,10 +637,11 @@ void test_work_is_sliced() {
     run(p.tx, txOps); run(p.rx, rxOps);
     p.tx.start(p.hello);
     p.rx.receive(p.hello, N, p.reply);
-    p.tx.receive(p.reply, N, p.confirm);
-    run(p.tx, txOps);
+    TEST_ASSERT_EQUAL(S::Busy, p.tx.receive(p.reply, N, out));
+    TEST_ASSERT_EQUAL(kConfirms, run(p.tx, txOps));
+    memcpy(p.confirm, out, N);
     TEST_ASSERT_EQUAL(S::Busy, p.rx.receive(p.confirm, N, out));
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, run(p.rx, rxOps));
+    TEST_ASSERT_EQUAL(kInstalls, run(p.rx, rxOps));
     memcpy(p.ready, out, N);
     TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, out));
     checkKeys(p.tx, p.rx);
@@ -623,8 +655,9 @@ static void tagMessage(uint8_t message[N]) {
     SHA256 hash;
     hash.resetHMAC(master, 16);
     hash.update(domain, sizeof(domain) - 1);
-    hash.update(message, 70);
-    hash.finalizeHMAC(master, 16, message + 70, 16);
+    hash.update(message, 71);
+    if (message[1] == 3 || message[1] == 5) hash.update(message + 87, 21); // CONFIRM, GRANT
+    hash.finalizeHMAC(master, 16, message + 71, 16);
 }
 // A PSK holder could send a low-order public key, which gives every scalar the same
 // shared secret. The exchange then never activates.
@@ -636,11 +669,10 @@ void test_low_order_public_key_never_activates() {
     reply[1] = 2;
     memset(reply + 34, 0, 32);
     reply[34] = 1; // u = 1
-    reply[66] = 1; // reply number 1
+    reply[66] = 1 << 2; // reply number 1
     tagMessage(reply);
-    TEST_ASSERT_EQUAL(S::Send, p.tx.receive(reply, N, confirm));
-    drain(p.tx);
-    memcpy(ready, confirm, N);
+    TEST_ASSERT_EQUAL(0, answer(p.tx, reply, confirm));
+    memcpy(ready, reply, N);
     ready[1] = 4;
     tagMessage(ready);
     TEST_ASSERT_EQUAL(S::Ignored, p.tx.receive(ready, N, out));
@@ -766,16 +798,22 @@ void test_used_slot_is_reused_and_stale_one_expires() {
     twoHellos(p.tx, a, b);
     startTx(p.tx, c);
     framesOf(a, 1, fa); framesOf(b, 2, fb); framesOf(c, 4, fc);
-    MurmurSessionFrames receiver;
-    for (unsigned i=0; i<10; ++i) receiver.receive(fa[i], 6, out);
-    for (unsigned i=0; i<10; ++i) receiver.receive(fb[i], 6, out);
-    // Both slots hold messages the session has not used: a third waits for one
-    // to run out of votes, at most four frames.
-    unsigned sent = 0;
-    bool complete = false;
-    while (!complete) complete = receiver.receive(fc[sent++ % 10], 6, out);
-    TEST_ASSERT_LESS_OR_EQUAL_UINT(10 + 4, sent);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(c, out, N);
+    // Both slots hold messages the session has not used. While both still come in, a third
+    // waits for one to run out of votes, at most four frames. If one has stopped, its slot is
+    // free after more than a whole pass of the other one.
+    for (bool stopped : {false, true}) {
+        MurmurSessionFrames receiver;
+        for (unsigned i=0; i<10; ++i) {
+            receiver.receive(fa[i], 6, out);
+            receiver.receive(fb[i], 6, out);
+        }
+        for (unsigned i=0; stopped && i<11; ++i) receiver.receive(fb[i % 10], 6, out);
+        unsigned sent = 0;
+        bool complete = false;
+        while (!complete) complete = receiver.receive(fc[sent++ % 10], 6, out);
+        TEST_ASSERT_EQUAL_UINT(stopped ? 10 : 10 + 4, sent);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(c, out, N);
+    }
     // A slot whose message the session used is taken at once.
     MurmurSessionFrames used;
     for (unsigned i=0; i<10; ++i) used.receive(fa[i], 6, out);
@@ -848,10 +886,11 @@ void test_packed_handshake_uses_29_fragments() {
     TEST_ASSERT_EQUAL_UINT8_ARRAY(hello, wire, N); // the omitted RX public key is zero
     TEST_ASSERT_EQUAL(S::Send, p.rx.receiveFramed(wire, reply));
     TEST_ASSERT_EQUAL_UINT(11, carry(reply, wire));
-    TEST_ASSERT_EQUAL(S::Send, p.tx.receiveFramed(wire, confirm));
+    TEST_ASSERT_EQUAL(S::Busy, p.tx.receiveFramed(wire, confirm));
+    TEST_ASSERT_EQUAL(kConfirms, drain(p.tx, confirm));
     TEST_ASSERT_EQUAL_UINT(4, carry(confirm, wire));
     p.settle();
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receiveFramed(wire, ready));
+    TEST_ASSERT_EQUAL(kInstalls, p.rx.receiveFramed(wire, ready));
     // A repeated CONFIRM re-sends READY without a second activation.
     TEST_ASSERT_EQUAL(S::Send, p.rx.receiveFramed(wire, out));
     TEST_ASSERT_EQUAL_UINT8_ARRAY(ready, out, N);
@@ -862,7 +901,14 @@ void test_packed_handshake_uses_29_fragments() {
     TEST_ASSERT_EQUAL_UINT(4, carry(ready, wire, 2));
 }
 void test_packed_messages_stay_authenticated() {
-    Pair p;
+    Pair p, q; // q's TX answers with a GRANT
+    uint8_t grant[N];
+    q.establish();
+    q.tx.start(q.hello);
+    q.rx.receive(q.hello, N, q.reply);
+    q.tx.offer(0x1234567, S::Mute | S::Several, false);
+    answer(q.tx, q.reply, grant);
+    q.settle();
     uint8_t hello[N], reply[N], confirm[N], wire[N], packed[MurmurSessionFrames::WireSize], out[N];
     p.settle();
     p.tx.start(hello);
@@ -870,15 +916,16 @@ void test_packed_messages_stay_authenticated() {
     p.rx.receiveFramed(wire, reply);
     carry(reply, wire);
     p.tx.receiveFramed(wire, confirm);
+    drain(p.tx, confirm);
     p.settle();
     // p.rx now waits for CONFIRM and p.tx for READY; both would answer an
     // intact HELLO or REPLY repeat. Flip every bit the wire carries.
     const struct { const uint8_t *message; S &to; unsigned bytes; } cases[] = {
-        {hello, p.rx, 50}, {reply, p.tx, 54}, {confirm, p.rx, 18}};
+        {hello, p.rx, 50}, {reply, p.tx, 55}, {confirm, p.rx, 20}, {grant, q.rx, 39}};
     for (const auto &c : cases) {
         MurmurSessionFrames::pack(c.message, packed);
         MurmurSessionFrames::unpack(packed, wire);
-        TEST_ASSERT_NOT_EQUAL(S::Ignored, c.message == confirm ? S::Send : c.to.receiveFramed(wire, out));
+        TEST_ASSERT_NOT_EQUAL(S::Ignored, c.message == confirm || c.message == grant ? S::Send : c.to.receiveFramed(wire, out));
         for (unsigned bit = 0; bit < c.bytes * 8; ++bit) {
             uint8_t bad[sizeof(packed)];
             memcpy(bad, packed, sizeof(packed));
@@ -889,7 +936,10 @@ void test_packed_messages_stay_authenticated() {
     }
     MurmurSessionFrames::pack(confirm, packed);
     MurmurSessionFrames::unpack(packed, wire);
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(kInstalls, p.rx.receiveFramed(wire, out));
+    MurmurSessionFrames::pack(grant, packed);
+    MurmurSessionFrames::unpack(packed, wire);
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, q.rx.receiveFramed(wire, out));
 }
 // MurmurLink takes the transfer ID from the tag. The RX's REPLYs to different
 // HELLOs share its public key but not their IDs (most of the time).
@@ -904,16 +954,19 @@ void test_transfer_id_comes_from_the_tag() {
         p.rx.receive(hello, N, reply);
         TEST_ASSERT_EQUAL_UINT(11, MurmurSessionFrames::pack(reply, wire));
         const uint8_t id = MurmurSessionFrames::transferId(wire);
-        TEST_ASSERT_EQUAL_UINT8(reply[70] & 15, id); // the first tag byte
-        TEST_ASSERT_EQUAL_UINT8(wire[38] & 15, id);
+        TEST_ASSERT_EQUAL_UINT8(reply[71] & 15, id); // the first tag byte
+        TEST_ASSERT_EQUAL_UINT8(wire[39] & 15, id);
         if (first == 16) first = id; else same += id == first;
     }
     TEST_ASSERT_LESS_THAN_UINT(16, same); // about 4 of 63 by chance
     MurmurSessionFrames::pack(hello, wire);
-    TEST_ASSERT_EQUAL_UINT8(hello[70] & 15, MurmurSessionFrames::transferId(wire));
+    TEST_ASSERT_EQUAL_UINT8(hello[71] & 15, MurmurSessionFrames::transferId(wire));
     uint8_t confirm[N] = {2, 3};
-    memset(confirm + 70, 0xA7, 16);
+    memset(confirm + 71, 0xA7, 16);
     TEST_ASSERT_EQUAL_UINT(4, MurmurSessionFrames::pack(confirm, wire));
+    TEST_ASSERT_EQUAL_UINT8(7, MurmurSessionFrames::transferId(wire));
+    confirm[1] = 5; // GRANT
+    TEST_ASSERT_EQUAL_UINT(8, MurmurSessionFrames::pack(confirm, wire));
     TEST_ASSERT_EQUAL_UINT8(7, MurmurSessionFrames::transferId(wire));
 }
 void test_frame_id_wrap_and_bounded_memory() {
@@ -931,6 +984,234 @@ void test_frame_id_wrap_and_bounded_memory() {
     TEST_ASSERT_LESS_THAN_UINT(768, sizeof(MurmurSession));
     TEST_ASSERT_LESS_THAN_UINT(352, sizeof(MurmurSessionFrames));
 }
+// Several RXs may have the same key. A HELLO can be for one of them.
+void test_hello_for_one_receiver() {
+    Rng tr{10}, ar{60}, br{90}, cr{120};
+    S tx{true, master, Rng::fill, &tr}, a{false, master, Rng::fill, &ar, 0xabc1234},
+        b{false, master, Rng::fill, &br, 0x8765678}, noId{false, master, Rng::fill, &cr};
+    uint8_t hello[N], wire[N], reply[N], confirm[N], ready[N], out[N];
+    drain(a); drain(b); drain(noId);
+    startTx(tx, hello);
+    carry(hello, wire);
+    TEST_ASSERT_EQUAL(S::Send, noId.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(S::Send, a.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(S::Send, b.receiveFramed(wire, reply));
+    TEST_ASSERT_EQUAL_HEX32(0, tx.peer());
+    carry(reply, wire);
+    TEST_ASSERT_EQUAL_HEX32(0x8765678, S::sender(wire));
+    TEST_ASSERT_EQUAL(S::Busy, tx.receiveFramed(wire, confirm));
+    TEST_ASSERT_EQUAL_HEX32(0x8765678, tx.peer()); // who answers
+    TEST_ASSERT_TRUE(tx.keyless());
+    TEST_ASSERT_EQUAL(kConfirms, drain(tx, confirm));
+
+    startTx(tx, hello, 0x1234); // the lower half of the ID is enough
+    TEST_ASSERT_EQUAL_HEX32(0x1234, tx.peer());
+    TEST_ASSERT_EQUAL_UINT(10, carry(hello, wire));
+    TEST_ASSERT_EACH_EQUAL_UINT8(0, wire + 34, 37); // only the tag says who it is for
+    TEST_ASSERT_EQUAL(S::Ignored, noId.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(S::Ignored, b.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(S::Ignored, b.receive(hello, N, out));
+    TEST_ASSERT_EQUAL(S::Send, a.receiveFramed(wire, reply));
+    TEST_ASSERT_EQUAL(S::Send, a.receiveFramed(wire, out)); // a repeat gets the same REPLY
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(reply, out, N);
+    carry(reply, wire);
+    TEST_ASSERT_EQUAL(S::Busy, tx.receiveFramed(wire, confirm));
+    TEST_ASSERT_EQUAL(kConfirms, drain(tx, confirm));
+    drain(a);
+    carry(confirm, wire);
+    TEST_ASSERT_EQUAL(S::Ignored, b.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(kInstalls, a.receiveFramed(wire, ready));
+    carry(ready, wire);
+    TEST_ASSERT_EQUAL(S::Activated, tx.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL_HEX32(0xabc1234, tx.peer());
+    checkKeys(tx, a);
+
+    drain(a);
+    startTx(tx, hello);
+    carry(hello, wire);
+    TEST_ASSERT_EQUAL(S::Send, a.receiveFramed(wire, reply));
+    TEST_ASSERT_EQUAL(S::Busy, tx.receive(reply, N, out));
+    TEST_ASSERT_FALSE(tx.keyless()); // it still has the keys of the exchange before
+    // Nothing else may be in the place of the RX public key and the reply number.
+    startTx(tx, hello, 0x1234);
+    for (unsigned i = 34; i < 71; ++i) {
+        if (i == 67 || i == 68) continue; // the ID
+        uint8_t bad[N];
+        memcpy(bad, hello, N); bad[i] = 1;
+        tagMessage(bad);
+        TEST_ASSERT_EQUAL(S::Ignored, a.receive(bad, N, out));
+    }
+    TEST_ASSERT_EQUAL(S::Send, a.receive(hello, N, out));
+}
+void test_receiver_id_depends_on_chip_and_key() {
+    // Expected values from Python's hmac, as above
+    const uint8_t chip[6] = {0x24,0x6f,0x28,1,2,3}, other[6] = {0x24,0x6f,0x28,1,2,4};
+    TEST_ASSERT_EQUAL_HEX32(0x89405fa9, S::receiverId(master, chip, 6));
+    TEST_ASSERT_EQUAL_HEX32(0x9108d581, S::receiverId(master, other, 6));
+    uint8_t key[16];
+    memcpy(key, master, 16); key[0] ^= 1;
+    TEST_ASSERT_TRUE(S::receiverId(key, chip, 6) != 0x89405fa9);
+    const uint8_t zero[4] = {0x86,0x73,0x04,0x00}; // the lower half would be 0
+    TEST_ASSERT_EQUAL_HEX32(0x88750001, S::receiverId(master, zero, 4));
+}
+static bool contains(const uint8_t *message, size_t length, const uint8_t key[16]) {
+    for (size_t i = 0; i + 16 <= length; ++i) if (!memcmp(message + i, key, 16)) return true;
+    return false;
+}
+// The first RX makes the key of the TX's packets together with the TX. Any other one gets the same key.
+void test_another_receiver_gets_the_same_key() {
+    Rng tr{10}, ar{60}, br{90};
+    S tx{true, master, Rng::fill, &tr}, a{false, master, Rng::fill, &ar, 0x1a2b1234}, b{false, master, Rng::fill, &br, 0x3c4d5678};
+    uint8_t hello[N], reply[N], confirm[N], ready[N], wire[N], out[N], up[16], down[16], bUp[16], bDown[16];
+    drain(a); drain(b);
+    startTx(tx, hello);
+    carry(hello, wire);
+    a.receiveFramed(wire, reply);
+    tx.offer(0xabcd37, S::Mute | S::Share | S::Several, true); // the one that gets a new key has the telemetry
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
+    // Reference messages and keys from Python, as above
+    checkHex("02032eba966e388740676ed10c1eb84bdfea0d3e67578fd2ef31d0757d98af8e6f32"
+             "90ad5230460619cdfe01fd4280ee94dd876b6ab88f54e68d41d893d431e8ab740534"
+             "122b1a472c19d0f81a5f88f5d535b2f01e279a000000000000000000000000000000"
+             "003700000006", confirm, N);
+    TEST_ASSERT_EQUAL_UINT(4, carry(confirm, wire));
+    drain(a);
+    TEST_ASSERT_EQUAL(kInstalls, a.receiveFramed(wire, ready));
+    TEST_ASSERT_EQUAL_HEX32(0x37, a.uplinkCount()); // a new key: the epoch starts at 0
+    TEST_ASSERT_FALSE(a.says(S::Mute));
+    TEST_ASSERT_TRUE(a.says(S::Share));
+    TEST_ASSERT_TRUE(a.says(S::Several));
+    TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
+    checkKeys(tx, a);
+    a.getKeys(up, down);
+    checkHex("c51a8251f6d64b9b7ded69edd3925102", up, 16);
+    checkHex("9c0a05b536966e96b1df8e4d259b88a8", down, 16);
+
+    startTx(tx, hello);
+    carry(hello, wire);
+    b.receiveFramed(wire, reply);
+    tx.offer(0x12345678, S::Mute | S::Several, false);
+    TEST_ASSERT_EQUAL(S::Busy, tx.receive(reply, N, confirm));
+    TEST_ASSERT_TRUE(tx.keyless());
+    TEST_ASSERT_FALSE(tx.alone()); // it has just started, so it can't know
+    TEST_ASSERT_EQUAL(S::Send, drain(tx, confirm)); // no new key
+    checkHex("0205de3cddac850723c3768dae0821b84d4f1a40b411303ccda418252cf283915d75"
+             "906ce40740a722d6b8c83b238e678b6d5a87ebb53f6734d7f923af7b5da43f4e0578"
+             "564d3c4c6780c2c79f8d496d8341ef5a2ae6d3e324ec4f38ea03a20ac146577ad72c"
+             "cf7856341205", confirm, N);
+    TEST_ASSERT_FALSE(contains(confirm, N, up)); // masked
+    tx.offer(0x99999999, 0, false); // the slots go on, the GRANT stays as it is
+    TEST_ASSERT_EQUAL(S::Send, tx.receive(reply, N, out));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(confirm, out, N);
+    TEST_ASSERT_EQUAL_UINT(8, carry(confirm, wire));
+    drain(b);
+    TEST_ASSERT_EQUAL(S::Ignored, a.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(kInstalls, b.receiveFramed(wire, ready));
+    TEST_ASSERT_EQUAL_HEX32(0x12345678, b.uplinkCount());
+    TEST_ASSERT_TRUE(b.says(S::Mute));
+    TEST_ASSERT_FALSE(b.says(S::Share));
+    TEST_ASSERT_TRUE(b.says(S::Several));
+    TEST_ASSERT_TRUE(tx.says(S::Mute));
+    TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
+    checkKeys(tx, b);
+    b.getKeys(bUp, bDown);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(up, bUp, 16);
+    checkHex("a1ab8a367224b3bf1550cae695f5326f", bDown, 16);
+    TEST_ASSERT_TRUE(a.sessionTag() != b.sessionTag());
+    TEST_ASSERT_EQUAL_HEX32(tx.sessionTag(), b.sessionTag());
+
+    // An RX that has the key already hears that it is the same one, and gets a new key for its telemetry
+    drain(a);
+    startTx(tx, hello);
+    a.receive(hello, N, reply);
+    TEST_ASSERT_EQUAL(S::Busy, tx.receive(reply, N, confirm));
+    TEST_ASSERT_FALSE(tx.keyless());
+    TEST_ASSERT_FALSE(tx.alone()); // the CONFIRM has told it
+    drain(tx, confirm); drain(a);
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, a.receive(confirm, N, ready));
+    a.getKeys(bUp, bDown);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(up, bUp, 16);
+    TEST_ASSERT_NOT_EQUAL(0, memcmp(down, bDown, 16));
+
+    // A key is no sign of others, unless the TX says so. meet(): or it was for another RX
+    for (int told = 0; told < 2; ++told) {
+        Pair p; p.establish();
+        p.tx.start(hello);
+        p.rx.receive(hello, N, reply);
+        TEST_ASSERT_EQUAL(S::Busy, p.tx.receive(reply, N, out));
+        TEST_ASSERT_FALSE(p.tx.keyless());
+        TEST_ASSERT_TRUE(p.tx.alone()); // as far as it knows
+        if (!told) p.rx.meet();
+        p.tx.offer(0x99999999, told ? S::Several : 0, false);
+        drain(p.tx, confirm); drain(p.rx);
+        p.rx.receive(confirm, N, ready);
+        p.settle();
+        startTx(p.tx, hello);
+        p.rx.receive(hello, N, reply);
+        TEST_ASSERT_EQUAL(S::Busy, p.tx.receive(reply, N, out));
+        TEST_ASSERT_FALSE(p.tx.keyless());
+        TEST_ASSERT_FALSE(p.tx.alone());
+    }
+}
+// A GRANT is of no use in another exchange, neither for the same RX nor for one that has restarted.
+void test_old_grant_is_refused() {
+    Pair p; p.establish();
+    uint8_t old[N], out[N], wire[N];
+    p.tx.start(p.hello);
+    p.rx.receive(p.hello, N, p.reply);
+    p.tx.offer(500, 0, false);
+    TEST_ASSERT_EQUAL(S::Send, answer(p.tx, p.reply, old));
+    p.settle();
+    TEST_ASSERT_EQUAL(S::Send | S::Activated, p.rx.receive(old, N, p.ready));
+    TEST_ASSERT_EQUAL(S::Activated, p.tx.receive(p.ready, N, out));
+    // A repeated one only gets READY again
+    TEST_ASSERT_EQUAL(S::Send, p.rx.receive(old, N, out));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(p.ready, out, N);
+    p.settle();
+    p.tx.start(p.hello);
+    p.rx.receive(p.hello, N, p.reply);
+    carry(old, wire);
+    TEST_ASSERT_EQUAL(S::Send, p.rx.receiveFramed(wire, out)); // READY of the exchange before
+    Rng rng(130);
+    S rx(false, master, Rng::fill, &rng);
+    drain(rx);
+    TEST_ASSERT_EQUAL(S::Ignored, rx.receiveFramed(wire, out));
+    rx.receive(p.hello, N, p.reply);
+    drain(rx);
+    TEST_ASSERT_EQUAL(S::Ignored, rx.receiveFramed(wire, out));
+    TEST_ASSERT_EQUAL(S::Ignored, rx.receive(old, N, out));
+    TEST_ASSERT_FALSE(rx.active());
+}
+// One key pair of the RX answers 63 different HELLOs at most, so that no reply number comes twice with the same keys.
+// The next HELLO waits for a new key pair, and what the old one has answered is over.
+void test_reply_numbers_are_unique_for_a_key_pair() {
+    Rng tr(10), rr(60);
+    S tx(true, master, Rng::fill, &tr), rx(false, master, Rng::fill, &rr);
+    uint8_t hello[N], reply[N], first[N], confirm[N], ready[N], out[N];
+    drain(rx);
+    for (unsigned i = 1; i <= 63; ++i) {
+        startTx(tx, hello);
+        TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, N, reply));
+        if (i == 1) memcpy(first, reply, N);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(first + 34, reply + 34, 32);
+        TEST_ASSERT_EQUAL_UINT8(i << 2 | 1, reply[66]);
+    }
+    TEST_ASSERT_EQUAL_UINT(2, rr.calls);
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
+    startTx(tx, hello);
+    TEST_ASSERT_EQUAL(S::Busy, rx.receive(hello, N, out));
+    TEST_ASSERT_EQUAL_UINT(4, rr.calls);
+    TEST_ASSERT_EQUAL(S::Ignored, rx.receive(confirm, N, out));
+    drain(rx);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, N, reply));
+    TEST_ASSERT_NOT_EQUAL(0, memcmp(first + 34, reply + 34, 32));
+    TEST_ASSERT_EQUAL_UINT8(1 << 2 | 1, reply[66]);
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
+    drain(rx);
+    TEST_ASSERT_EQUAL(kInstalls, rx.receive(confirm, N, ready));
+    TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
+    checkKeys(tx, rx);
+}
 // The TX gives up on an exchange (10 s retry) and starts a new one. A copy of the
 // old exchange's CONFIRM must not complete it: the new exchange must still complete.
 void test_abandoned_exchange_cannot_complete_later() {
@@ -941,7 +1222,7 @@ void test_abandoned_exchange_cannot_complete_later() {
     rx.tick(1000);
     tx.start(ha);
     TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, N, ra));
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(ra, N, ca)); // this CONFIRM never arrives
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, ra, ca)); // this CONFIRM never arrives
     rx.tick(9000);
     TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, N, out)); // a late copy does not refresh it
     rx.tick(11000);
@@ -949,10 +1230,10 @@ void test_abandoned_exchange_cannot_complete_later() {
     drain(tx);
     tx.start(hb);
     TEST_ASSERT_EQUAL(S::Send, rx.receive(hb, N, rb));
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(rb, N, cb));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, rb, cb));
     drain(tx); drain(rx);
     TEST_ASSERT_EQUAL(S::Ignored, rx.receive(ca, N, out));
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, rx.receive(cb, N, ready));
+    TEST_ASSERT_EQUAL(kInstalls, rx.receive(cb, N, ready));
     TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
     checkKeys(tx, rx);
 }
@@ -967,24 +1248,24 @@ void test_replayed_abandoned_exchange_stays_dead() {
     rx.tick(1000);
     tx.start(ha);
     TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, N, ra));
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(ra, N, ca)); // recorded; never arrives
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, ra, ca)); // recorded; never arrives
     rx.tick(11000);
     startTx(tx, hb); // the TX gives up on A
     TEST_ASSERT_EQUAL(S::Send, rx.receive(hb, N, rb));
     rx.tick(12000); // A's spare window is over
     TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, N, out)); // replayed: answered again
     TEST_ASSERT_EQUAL_UINT8_ARRAY(ra + 2, out + 2, 64); // the same public keys
-    TEST_ASSERT_NOT_EQUAL(0, memcmp(ra + 66, out + 66, 4)); // a new number
+    TEST_ASSERT_NOT_EQUAL(ra[66], out[66]); // a new number
     drain(rx);
     TEST_ASSERT_EQUAL(S::Ignored, rx.receive(ca, N, out));
     TEST_ASSERT_FALSE(rx.active());
     // The TX's own exchange, displaced a moment ago, still completes.
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(rb, N, cb));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, rb, cb));
     drain(tx);
     rx.tick(12500);
     // The RX computed its shared secret for the replayed HELLO, so B's comes now.
     TEST_ASSERT_EQUAL(S::Busy, rx.receive(cb, N, out));
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, drain(rx, ready));
+    TEST_ASSERT_EQUAL(kInstalls, drain(rx, ready));
     TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
     checkKeys(tx, rx);
 }
@@ -1001,12 +1282,12 @@ void test_confirmed_exchange_keeps_its_place() {
     startTx(b, hb);
     TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, N, ra));
     TEST_ASSERT_EQUAL(S::Send, rx.receive(hb, N, rb)); // A becomes the spare
-    TEST_ASSERT_EQUAL(S::Send, a.receive(ra, N, ca));
-    TEST_ASSERT_EQUAL(S::Send, b.receive(rb, N, cb));
+    TEST_ASSERT_EQUAL(kConfirms, answer(a, ra, ca));
+    TEST_ASSERT_EQUAL(kConfirms, answer(b, rb, cb));
     drain(a); drain(b);
     TEST_ASSERT_EQUAL(S::Busy, rx.receive(cb, N, out)); // B's secret is still computing
     TEST_ASSERT_EQUAL(S::Ignored, rx.receive(ca, N, out));
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, drain(rx, ready));
+    TEST_ASSERT_EQUAL(kInstalls, drain(rx, ready));
     TEST_ASSERT_EQUAL(S::Activated, b.receive(ready, N, out));
     checkKeys(b, rx);
 }
@@ -1023,10 +1304,10 @@ void test_recent_displaced_exchange_completes() {
     TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, N, out)); // repeated: still current
     rx.tick(9500);
     TEST_ASSERT_EQUAL(S::Send, rx.receive(oldHello, N, out));
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(reply, N, confirm));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
     drain(tx);
     TEST_ASSERT_EQUAL(S::Busy, rx.receive(confirm, N, ready)); // computing for oldHello
-    TEST_ASSERT_EQUAL(S::Send | S::Activated, drain(rx, ready));
+    TEST_ASSERT_EQUAL(kInstalls, drain(rx, ready));
     TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
     checkKeys(tx, rx);
 }
@@ -1044,13 +1325,13 @@ void test_older_hello_does_not_displace_the_exchange() {
     TEST_ASSERT_EQUAL(S::Send, rx.receive(oldHello, N, out));
     TEST_ASSERT_EQUAL_UINT(2, rr.calls); // one key pair answers both HELLOs
     // Its CONFIRM still completes it, on the wire too (tag only).
-    TEST_ASSERT_EQUAL(S::Send, tx.receive(reply, N, confirm));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
     drain(tx); drain(rx);
     MurmurSessionFrames::pack(confirm, wire);
     MurmurSessionFrames::unpack(wire, out);
     const uint8_t result = rx.receiveFramed(out, ready);
     TEST_ASSERT_TRUE(result == (S::Send | S::Activated) || result == S::Busy);
-    if (result == S::Busy) TEST_ASSERT_EQUAL(S::Send | S::Activated, drain(rx, ready));
+    if (result == S::Busy) TEST_ASSERT_EQUAL(kInstalls, drain(rx, ready));
     TEST_ASSERT_EQUAL(S::Activated, tx.receive(ready, N, out));
     checkKeys(tx, rx);
 }
@@ -1085,6 +1366,11 @@ int main() {
     RUN_TEST(test_fragmented_handshake_under_loss_and_duplicates);
     RUN_TEST(test_packed_handshake_uses_29_fragments);
     RUN_TEST(test_packed_messages_stay_authenticated);
+    RUN_TEST(test_hello_for_one_receiver);
+    RUN_TEST(test_receiver_id_depends_on_chip_and_key);
+    RUN_TEST(test_another_receiver_gets_the_same_key);
+    RUN_TEST(test_old_grant_is_refused);
+    RUN_TEST(test_reply_numbers_are_unique_for_a_key_pair);
     RUN_TEST(test_transfer_id_comes_from_the_tag);
     RUN_TEST(test_frame_id_wrap_and_bounded_memory);
     RUN_TEST(test_foreign_frames_do_not_reset_assembly);

@@ -10,6 +10,7 @@
 #include "MeanAccumulator.h"
 #include "PFD.h"
 #include "PWM.h"
+#include "RateSearch.h"
 #include "dynpower.h"
 #include "freqTable.h"
 #include "msp.h"
@@ -490,14 +491,38 @@ void ICACHE_RAM_ATTR LinkStatsToOta(OTA_LinkStats_s * const ls)
     } \
 }
 
+#if defined(MURMUR_ENCRYPT)
+static bool murmurSlotIsFree = false; // a telemetry slot that we leave to another receiver with the same phrase
+#endif
+
 bool ICACHE_RAM_ATTR HandleSendDataDl()
 {
     uint8_t modresult = OtaNonce % ExpressLRS_currTlmDenom;
 
-    if ((connectionState == disconnected) || (ExpressLRS_currTlmDenom == 1) || (alreadyTLMresp == true) || (modresult != 0) || !teamraceHasModelMatch)
+#if defined(MURMUR_ENCRYPT)
+    murmurSlotIsFree = false;
+#endif
+    if ((connectionState == disconnected) || (ExpressLRS_currTlmDenom == 1) || (alreadyTLMresp == true) || (modresult != 0)
+#if !defined(MURMUR_ENCRYPT)
+        || !teamraceHasModelMatch
+#endif
+        )
     {
         return false; // don't bother sending tlm if disconnected or TLM is off
     }
+#if defined(MURMUR_ENCRYPT)
+    // In a team race the receiver that isn't selected is silent, too. But after a restart of the TX it has to get
+    // the new key, or it would never see that it is selected again.
+    if (!MurmurUseTelemetrySlot(ExpressLRS_currTlmDenom) || !(teamraceHasModelMatch || MurmurNeedsKey()))
+    {
+        murmurSlotIsFree = true;
+        alreadyTLMresp = true; // the TX doesn't send now, so don't count a missed packet
+#if defined(RADIO_SX127X)
+        Radio.RXnb(); // when this slot has a new channel, HandleFHSS() has left the radio in standby for the telemetry
+#endif
+        return false;
+    }
+#endif
 
     // ESP requires word aligned buffer
     WORD_ALIGNED_ATTR OTA_Packet_s otaPkt = {0};
@@ -878,6 +903,7 @@ static constexpr int32_t murmurOldRateMemory = 10000;
 // where its packets come in. Coming back to that rate can take half a minute.
 static constexpr uint32_t murmurHeardWait = 5000;
 static volatile bool murmurHeard; // packets have come in since the search moved to this rate, and they fit it
+static RateSearch murmurSearch;
 
 // Rates with the same modulation hear each other: the packets of 200Hz Full come in at 250Hz too, and the
 // wait would be in vain. There they are not a whole number of slots apart, or go on when the TX would have
@@ -1308,6 +1334,8 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
             const uint64_t missed = (uint64_t)(millis() - murmurLostMillis) * 1000 / ExpressLRS_currAirRate_Modparams->interval;
             MurmurResyncCounter(missed > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)missed);
         } else {
+            if (FHSSgetCurrIndex() != otaSync->fhssIndex)
+                MurmurExpectNewKey();
             FHSSsetCurrIndex(otaSync->fhssIndex);
             OtaNonce = otaSync->nonce;
             extern void MurmurSyncNonce();
@@ -1338,6 +1366,8 @@ bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
     }
     uint32_t const beginProcessing = micros();
 #if defined(MURMUR_ENCRYPT)
+    if (murmurSlotIsFree && hwTimer::running) // without the timer the slots stand still
+        return false; // the telemetry of the other receiver
     if (connectionState == disconnected)
         murmurHear(beginProcessing);
 #endif
@@ -1992,16 +2022,27 @@ static void cycleRfMode(unsigned long now)
     // Actually cycle the RF mode if not LOCK_ON_FIRST_CONNECTION
     if (LockRFmode == false && (now - RFmodeLastCycled) > (cycleInterval * RFmodeCycleMultiplier))
     {
+        uint8_t nextRate = scanIndex % RATE_MAX;
+#if defined(MURMUR_ENCRYPT)
+        const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
+        // A longer stay is the first one on the saved rate, or packets of the TX have come in here
+        const bool isLonger = RFmodeCycleMultiplier != 1;
+        if (isLonger)
+            murmurSearch.setHome(rate);
+        // A look at that rate takes one cycle, too, so the time of the longer stay doesn't count
+        nextRate = murmurSearch.next(rate, isLonger ? cycleInterval : now - RFmodeLastCycled, nextRate, now);
+#endif
         RFmodeLastCycled = now;
         LastSyncPacket = now;           // reset this variable
         // Display the current air rate to the user as an indicator something is happening
-        SetRFLinkRate(scanIndex % RATE_MAX, false); // switch between rates
+        SetRFLinkRate(nextRate, false); // switch between rates
 #if defined(MURMUR_ENCRYPT)
         murmurHeard = false;
 #endif
         LQCalc.reset100();
         LQCalcDVDA.reset100();
-        scanIndex++;
+        if (nextRate == scanIndex % RATE_MAX)
+            scanIndex++;
         Radio.RXnb();
         DBGLN("%u", ExpressLRS_currAirRate_Modparams->interval);
 
@@ -2082,6 +2123,9 @@ static void ExitBindingMode()
     // Force RF cycling to start at the beginning immediately
     scanIndex = RATE_MAX;
     RFmodeLastCycled = 0;
+#if defined(MURMUR_ENCRYPT)
+    RFmodeCycleMultiplier = 1; // the TX leaves the binding rate now, so the search must not come back to it
+#endif
     LockRFmode = false;
     LostConnection(false);
 
@@ -2489,7 +2533,13 @@ void setup()
         setupBindingFromConfig();
 #if defined(MURMUR_ENCRYPT)
         extern void MurmurGetEncKey(uint8_t out[16]);
-        MurmurInit(false);
+        // The chip's address tells this RX from others with the same phrase
+#if defined(PLATFORM_ESP8266)
+        const uint32_t chip = ESP.getChipId();
+#else
+        const uint64_t chip = ESP.getEfuseMac();
+#endif
+        MurmurInit(false, MurmurRandom, nullptr, MurmurReceiverId(&chip, sizeof(chip)));
         { uint8_t ek[16]; MurmurGetEncKey(ek); FHSSrandomiseFHSSsequenceSecure(ek); }
         DBGLN("MurmurLRS: encryption + FHSSv2 active (RX)");
 #else
@@ -2579,7 +2629,7 @@ void loop()
             LastSyncPacket = now;
         // The TX listens in every other slot until there are keys. It says so in a single SYNC, and if
         // that one is lost, our answer would go out at the old ratio, a fragment every 64 slots.
-        if (!MurmurSessionReady() && ExpressLRS_currTlmDenom != 2)
+        if (handshakeHeard >= MurmurLink::Fragment && MurmurNeedsTelemetry() && ExpressLRS_currTlmDenom != 2)
         {
             ExpressLRS_currTlmDenom = 2;
             telemBurstValid = false;

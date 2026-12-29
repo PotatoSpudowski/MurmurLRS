@@ -99,6 +99,9 @@ static void ICACHE_RAM_ATTR RequestSync()
 ////////////////////////////////////////////////
 
 static uint32_t LastTLMpacketRecv_Ms = 0;
+#if defined(MURMUR_ENCRYPT)
+static uint8_t usualTlmDenom = 1; // the telemetry ratio without the extra slots for RXs that ask for a key
+#endif
 static uint32_t LinkStatsLastReported_Ms = 0;
 static uint32_t RxDisconnected_Ms = 0;
 static bool commitInProgress = false;
@@ -126,6 +129,9 @@ static uint8_t BindingSendCount;
 bool RxWiFiReadyToSend = false;
 
 static TxTlmRcvPhase_e TelemetryRcvPhase = ttrpTransmitting;
+#if defined(MURMUR_ENCRYPT)
+static bool murmurSlotIsFree = false; // the receiver leaves this telemetry slot to another one with the same phrase
+#endif
 StubbornReceiver DataDlReceiver;
 StubbornSender DataUlSender;
 uint8_t CRSFinBuffer[CRSF_MAX_PACKET_LEN+1];
@@ -437,17 +443,36 @@ expresslrs_tlm_ratio_e ICACHE_RAM_ATTR UpdateTlmRatioEffective()
 
 #if defined(MURMUR_ENCRYPT)
   // Sessions require bidirectional confirmation and peer-reboot detection.
-  if (!MurmurSessionReady()) retVal = TLM_RATIO_1_2;
-  else if (retVal == TLM_RATIO_NO_TLM ||
-           TLMratioEnumToValue(retVal) * ExpressLRS_currAirRate_Modparams->interval > 500000)
+  if (retVal == TLM_RATIO_NO_TLM || TLMratioEnumToValue(retVal) * ExpressLRS_currAirRate_Modparams->interval > 500000)
     retVal = TLM_RATIO_1_16;
+  const uint8_t usualBefore = usualTlmDenom;
+  usualTlmDenom = TLMratioEnumToValue(retVal);
+  if (MurmurNeedsTelemetry()) retVal = TLM_RATIO_1_2;
+  // With several receivers every other telemetry slot is for those that ask for the key. One that has restarted in
+  // flight can only ask in these slots. If its signal is weak, a few per second are not enough. Right after our own
+  // start every receiver needs a new key, so there are even more of these slots.
+  else if (MurmurSeveralReceivers() || MurmurHasJustStarted())
+  {
+    if (retVal < TLM_RATIO_1_2)
+      retVal = std::max(MurmurHasJustStarted() ? TLM_RATIO_1_8 : TLM_RATIO_1_16, (expresslrs_tlm_ratio_e)(retVal + 1));
+  }
+  // With one receiver there are twice as many slots when nothing came in the last two. Then there are more SYNCs, too,
+  // and each one frees a slot.
+  else if (retVal < TLM_RATIO_1_16 && SyncPacketLastSent - LastTLMpacketRecv_Ms >
+           2U * usualTlmDenom * ExpressLRS_currAirRate_Modparams->interval / 1000U)
+    retVal = (expresslrs_tlm_ratio_e)(retVal + 1);
   updateTelemDenom = true;
 #endif
   if (updateTelemDenom)
   {
     uint8_t newTlmDenom = TLMratioEnumToValue(retVal);
     // Delay going into disconnected state when the TLM ratio increases
+#if defined(MURMUR_ENCRYPT)
+    // For the extra slots there is no need, they don't change the time without telemetry until then
+    if (connectionState == connected && usualBefore > usualTlmDenom)
+#else
     if (connectionState == connected && ExpressLRS_currTlmDenom > newTlmDenom)
+#endif
       LastTLMpacketRecv_Ms = SyncPacketLastSent;
     ExpressLRS_currTlmDenom = newTlmDenom;
   }
@@ -669,13 +694,24 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
   // A receiver that restarted in flight can only join on a SYNC. The link counts as lost after five
   // missing telemetry packets. Don't wait that long, send SYNC often as soon as one is overdue. But
   // not during a telemetry boost: the next SYNC ends it, and at 1:2 a lost link is noticed soon.
-  if (syncTelemBoostState == stbIdle &&
-    now - LastTLMpacketRecv_Ms > (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval * 3 / 2000U)
+  // The same goes for one that we don't hear, because another receiver has the telemetry.
+  const bool company = MurmurCompany();
+  // Nothing comes in a slot that is free for other receivers, so it doesn't count. It is free because of a SYNC, and
+  // another SYNC for it would free the next one.
+  const uint32_t spare = murmurSlotIsFree ? ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval / 1000U : 0;
+  if (syncTelemBoostState == stbIdle && (company ||
+    now - LastTLMpacketRecv_Ms > spare + (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval * 3 / 2000U))
     SyncInterval = ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected;
 #endif
   bool skipSync = InBindingMode ||
     // TLM_RATIO_DISARMED keeps sending sync packets even when armed until the RX stops sending telemetry and the TLM=Off has taken effect
     (isTlmDisarmed && isArmed && (ExpressLRS_currTlmDenom == 1));
+#if defined(MURMUR_ENCRYPT)
+  // Wide mode sends each switch in two of 16 slots. With 4 or 8 channels at 25Hz, a SYNC every 16 slots would
+  // always take one of the two and telemetry the other one, and the RX gives out no sticks without that switch.
+  static uint8_t syncNonce; // slot of the last regular SYNC
+  skipSync = skipSync || (MurmurKeyIsShared() && (uint8_t)(OtaNonce - syncNonce) == 16);
+#endif
 
   uint8_t NonceFHSSresult = OtaNonce % ExpressLRS_currAirRate_Modparams->FHSShopInterval;
 
@@ -700,6 +736,14 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
     otaPkt.std.type = PACKET_TYPE_SYNC;
     GenerateSyncPacketData(OtaIsFullRes ? &otaPkt.full.sync.sync : &otaPkt.std.sync);
     syncSlot = (syncSlot + 1) % (ExpressLRS_currAirRate_Modparams->FHSShopInterval * 2);
+#if defined(MURMUR_ENCRYPT)
+    syncNonce = OtaNonce;
+    // In most regions the sync channel always comes at the same slot of the ratios 1:8 and 1:16. An RX that is one
+    // or two slots behind may have its telemetry slot at the time of the SYNC, and would miss four to six in a row.
+    // So take the next slot each time, not every other time.
+    if (company)
+      syncSlot = (NonceFHSSresult + 1) * 2 % (ExpressLRS_currAirRate_Modparams->FHSShopInterval * 2);
+#endif
   }
 #if defined(MURMUR_ENCRYPT)
   else if (MurmurPrepareSessionPacket(&otaPkt))
@@ -809,7 +853,7 @@ void ICACHE_RAM_ATTR nonceAdvance()
 // then keep the RX from noticing, and control would never come back.
 static void ICACHE_RAM_ATTR countSilently()
 {
-  if (InBindingMode || !MurmurSessionReady())
+  if (InBindingMode || !MurmurKeyIsShared())
     return;
   // The slot skipped for telemetry has passed, and skipping another one could skip a hop
   TelemetryRcvPhase = ttrpTransmitting;
@@ -882,8 +926,15 @@ void ICACHE_RAM_ATTR timerCallback()
     linkStats.downlink_Link_quality = LqTQly.getLQ();
 #endif
     LqTQly.inc();
+#if defined(MURMUR_ENCRYPT)
+    murmurSlotIsFree = !MurmurUseTelemetrySlot(ExpressLRS_currTlmDenom);
+#endif
     return;
   }
+#if defined(MURMUR_ENCRYPT)
+  else if (TelemetryRcvPhase == ttrpExpectingTelem && murmurSlotIsFree)
+    LqTQly.add(); // nothing was missed
+#endif
   else if (TelemetryRcvPhase == ttrpExpectingTelem && !LqTQly.currentIsSet())
   {
     // Indicate no telemetry packet received to the DP system
@@ -914,7 +965,7 @@ static void UARTconnected()
   rxAnswered = false;
   NoAnswerSince_Ms = rfModeLastChangedMS;
   // Not if only the handset was away and the RX missed the last rate change: then it isn't here
-  if (tlmSinceRateChange || !MurmurSessionReady())
+  if (tlmSinceRateChange || !MurmurKeyIsShared())
     rxMayBeDeaf = true;
 #endif
 
@@ -1121,9 +1172,15 @@ static void UpdateConnectDisconnectStatus()
 {
   // Number of telemetry packets which can be lost in a row before going to disconnected state
   constexpr unsigned RX_LOSS_CNT = 5;
+#if defined(MURMUR_ENCRYPT)
+  // Extra slots don't make the time shorter: some are free for other RXs, and the RX may not know yet that it has them
+  const uint32_t tlmDenom = std::max(ExpressLRS_currTlmDenom, usualTlmDenom);
+#else
+  const uint32_t tlmDenom = ExpressLRS_currTlmDenom;
+#endif
   // Must be at least 512ms and +2 to account for any rounding down and partial millis()
   const uint32_t msConnectionLostTimeout = std::max((uint32_t)512U,
-    (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval / (1000U / RX_LOSS_CNT)
+    tlmDenom * ExpressLRS_currAirRate_Modparams->interval / (1000U / RX_LOSS_CNT)
     ) + 2U;
   // Capture the last before now so it will always be <= now
   const uint32_t lastTlmMillis = LastTLMpacketRecv_Ms;
@@ -1260,7 +1317,7 @@ static void CheckWaitingRate()
     const uint8_t saved = config.GetRate();
     const uint8_t wanted = WantedRate();
     uint8_t next = wanted;
-    if (!answering && (wanted != saved || !MurmurSessionReady()))
+    if (!answering && (wanted != saved || !MurmurKeyIsShared()))
     {
       if (picked != lastPicked)
         next = picked;

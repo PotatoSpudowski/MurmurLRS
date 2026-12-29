@@ -18,8 +18,9 @@ exchange must not activate its keys after either peer reboots. An authenticated
 message retransmission must not reset packet counters or reinstall old keys.
 
 The protocol authenticates possession of the pair's PSK, not a device identity.
-Sharing a PSK with other devices makes those devices equally trusted. It does not
-protect against a compromised endpoint, weak phrases, traffic analysis,
+Sharing a PSK with other devices makes those devices equally trusted, and all of
+them can read the TX's packets, see [More than one receiver](#more-than-one-receiver).
+It does not protect against a compromised endpoint, weak phrases, traffic analysis,
 jamming, or resource exhaustion by a nearby transmitter. Whoever extracts the
 PSK or the flash can impersonate either side from then on, but cannot recover
 the traffic keys of completed exchanges (see Forward secrecy). The protocol has
@@ -36,10 +37,12 @@ the current traffic keys and the PSK.
 
 Limits:
 
-- The traffic keys of the session in use stay in RAM until the next exchange
-  replaces them or the device powers off. Reading a powered device's RAM
-  exposes the current session, and also the next one: each side computes the
-  key pair for its next exchange in advance.
+- The traffic keys in use stay in RAM until the device powers off or gets new
+  ones. A telemetry key belongs to one exchange. The key of the TX's packets is
+  the same for all RXs and stays until the TX restarts, see
+  [More than one receiver](#more-than-one-receiver). Reading the RAM of a powered
+  device exposes everything that was sent with its present keys, and also its next
+  exchange: each side computes the key pair for that one in advance.
 - The RX answers every HELLO with the same key pair until an exchange
   completes, and the TX keeps its key pair for one attempt. Until then that
   secret is in RAM, but no traffic uses keys derived from it.
@@ -53,21 +56,30 @@ Limits:
 
 ## Version 2 messages
 
-All messages are exactly 86 bytes, with explicit byte serialization:
+All messages are exactly 108 bytes, with explicit byte serialization. Only CONFIRM and
+GRANT use bytes 87..107, they are zero in the others:
 
 ```
-byte 0       version = 2
-byte 1       type: HELLO=1, REPLY=2, CONFIRM=3, READY=4
-bytes 2..33  TX X25519 public key (32 bytes)
-bytes 34..65 RX X25519 public key (32 bytes; zero in HELLO only)
-bytes 66..69 reply number (little-endian; zero in HELLO only)
-bytes 70..85 first 16 bytes of the HMAC-SHA-256 tag
+byte 0         version = 2
+byte 1         type: HELLO=1, REPLY=2, CONFIRM=3, READY=4, GRANT=5
+bytes 2..33    TX X25519 public key (32 bytes)
+bytes 34..65   RX X25519 public key (32 bytes; zero in HELLO only)
+byte 66        reply number in the upper six bits, two flags of the RX (zero in HELLO only)
+bytes 67..70   the RX's ID, little endian (in HELLO zero, or only the short ID of the
+               RX that shall answer)
+bytes 71..86   first 16 bytes of the HMAC-SHA-256 tag
+bytes 87..102  GRANT: the masked uplink key; CONFIRM: zero
+bytes 103..106 CONFIRM, GRANT: the count of the TX's latest packet, little endian
+byte 107       CONFIRM, GRANT: flags. 1: another RX has the telemetry, 2: leave every
+               other telemetry slot free for 30 s, 4: there are other RXs
 ```
 
-Bytes 2..69 identify an exchange. The tag input is ASCII
+The flags in byte 66 are bit 0: the RX has no keys at all, and bit 1: it has met another
+RX since it was switched on. Bytes 2..70 identify an exchange. The tag input is ASCII
 `MurmurLRS/session-auth/v2` (without a terminating NUL), followed by bytes
-0..69. The HMAC key is the PSK. Version, role/message type, both public keys and
-the reply number are authenticated. Unsupported versions, wrong message types,
+0..70, and in CONFIRM and GRANT by bytes 87..107. The HMAC key is the PSK. Version,
+role/message type, both public keys, the reply number, the RX's ID and everything that
+comes with a key are authenticated. Unsupported versions, wrong message types,
 wrong lengths, and invalid tags do not change handshake state. Tag comparison
 uses the vendored constant-time comparison routine. Version 2 replaces version 1
 without negotiation, so there is no older version to fall back to, and both
@@ -75,34 +87,37 @@ ends need firmware with the same version.
 
 1. TX sends HELLO with the public key of a key pair used for this exchange only.
 2. RX verifies HELLO and sends REPLY with both public keys and a reply number.
-   It answers every HELLO with the same key pair until an exchange completes, so
+   It answers up to 63 HELLOs with the same key pair until an exchange completes, so
    repeated or replayed HELLOs cost no new key pair, and it starts computing the
    shared secret with the TX's key right away. Each new exchange it answers with
    that key pair gets the next reply number, so a replayed HELLO of an exchange
    the TX gave up on starts a different exchange, which the recorded CONFIRM of
    the old one cannot complete.
-3. TX verifies REPLY against its pending public key, sends CONFIRM, and starts
-   computing the shared secret.
-4. RX verifies CONFIRM against its pending exchange, installs keys once, and
-   sends READY. TX installs keys once after verifying READY for that same exchange.
+3. TX verifies REPLY against its pending public key, computes the shared secret, and
+   sends CONFIRM, or GRANT if another RX may already have the key of its packets.
+4. RX verifies that message against its pending exchange, installs keys once, and sends
+   READY. TX installs the telemetry key once after verifying READY for that same exchange.
 
 A confirmation that arrives while its shared secret is still being computed
 waits for it (`Busy`); `work()` then activates the exchange with the same
 results `receive()` would have given. Until it does, HELLOs are ignored and no
 CONFIRM for another exchange is accepted, so nothing can take the place of a
-confirmed exchange. All-zero public keys are rejected.
+confirmed exchange. On the TX a REPLY waits in the same way, and `work()` gives the
+answer to it. All-zero public keys are rejected.
 A low-order public key, which only a PSK holder can authenticate, gives an
 all-zero shared secret, and that exchange never activates.
 
 Lost messages are handled by retries of the same exchange. An RX that receives a
-repeated CONFIRM for its current session re-sends READY without an `Activated`
+repeated CONFIRM or GRANT for its current session re-sends READY without an `Activated`
 event. A delayed confirmation for the current active session also leaves a newer
 pending exchange intact. Starting a pending exchange keeps active keys available
 until confirmation. The application must interpret the result as bit flags, send
-output only on `Send`, and install keys/reset counters **only on `Activated`**.
+output only on `Send`, and install keys/reset counters **only on `Activated`**, and
+those of the TX's packets only on `NewUplink`.
 
-RX and TX activation is not simultaneous: after CONFIRM, RX can have new keys
-while TX is waiting for READY. The adapter must handle that transition explicitly;
+RX and TX activation is not simultaneous. The TX uses a new uplink key from its
+CONFIRM on, so the RX can read the sticks as soon as it has the CONFIRM. The new
+telemetry key counts from READY on. The adapter must handle that transition explicitly;
 this module does not promise uninterrupted traffic during rekeying. A new TX
 exchange must be initiated after a peer restart or an expired pending attempt.
 The adapter implements peer-restart detection and retry timeouts as described below.
@@ -112,12 +127,15 @@ The adapter implements peer-restart detection and retry timeouts as described be
 Use RFC 5869 HKDF-SHA-256:
 
 ```
-salt = TX public key || RX public key || reply number (68 bytes)
+salt = TX public key || RX public key || reply number and flags || RX ID (69 bytes)
 IKM = X25519 shared secret || PSK
 uplink key   = HKDF(salt, IKM, "MurmurLRS/session-key/v2/uplink",   32)[0:16]
 downlink key = HKDF(salt, IKM, "MurmurLRS/session-key/v2/downlink", 32)[0:16]
+mask         = HKDF(salt, IKM, "MurmurLRS/session-key/v2/mask",     32)[0:16]
 ```
 
+Every exchange makes a downlink key. An exchange that ends with CONFIRM also makes
+the uplink key. A GRANT carries the present one, XORed with the mask of its own exchange.
 The implementation supports one 32-byte expand block. Traffic directions use
 different keys. Public keys are public; the shared secret and the PSK supply
 key entropy. With the PSK in the IKM, the keys are never weaker than version 1's,
@@ -132,11 +150,14 @@ release; see [vendor/README.md](vendor/README.md).
 Each fragment is six bytes: four bits of transfer ID, four bits of fragment
 index, then five message bytes. The wire leaves out transcript bytes the
 receiver already holds: the zero RX public key and reply number in HELLO, the
-TX's own public key in REPLY, and the whole exchange in CONFIRM and READY.
-HELLO takes ten fragments (version, type, public key, tag), REPLY eleven (the
-same plus the reply number), CONFIRM and READY four (version, type, tag), so the
-four-message handshake requires at least 29 radio packets (22 in version 1),
-before retries and other RF traffic. Fragment 0 carries the type, which sets the
+TX's own public key in REPLY, and the whole exchange in the other messages. CONFIRM
+also leaves out the zero key and all but the lowest byte of the count, because a new
+key starts to count at the present slot. HELLO takes ten fragments (version, type,
+public key, tag), REPLY eleven (the same plus reply number, flags and RX ID), CONFIRM
+and READY four (version, type, tag, and in CONFIRM count and flags) and GRANT eight. So
+the four-message handshake requires at least 29 radio packets (22 in version 1), 33 with
+a GRANT, before retries and other RF traffic. An RX takes a HELLO as one for any RX
+first, and then as one for itself. Fragment 0 carries the type, which sets the
 fragment count. Any other type is sent whole in ten fragments.
 This fits the six-byte standard payload and also fits the full-resolution
 payload without growing OTA packet sizes. On the radio link the transfer ID is
@@ -144,15 +165,16 @@ four bits of the message's tag, so a message sent again keeps its ID; it is an
 assembly aid, not an authentication or replay mechanism.
 
 Assembly uses two fixed slots, so frames of another message do not discard the
-one in progress. Each slot keeps up to two copies of every fragment and uses the
+one in progress. A message that has stopped coming gives up its slot after twelve
+frames of others. Each slot keeps up to two copies of every fragment and uses the
 one heard more often lately. Out-of-order fragments are accepted and identical
 duplicates ignored. Retransmitting the same message retains its transfer ID and
 send position so repeated HELLOs cannot continually restart a pending response.
 Fragment assembly alone never authenticates a message; the caller must pass the
 complete result through `MurmurSession::receiveFramed()`, which fills the
 omitted bytes from the receiver's own pending or completed exchange and then
-runs the same checks as `receive()`. The HMAC tag still covers all 70
-transcript bytes, so a filled-in public key or reply number the sender did not
+runs the same checks as `receive()`. The HMAC tag still covers all
+bytes, so a filled-in public key or reply number the sender did not
 use fails exactly as a wrong one on the wire would.
 
 There is no heap allocation. The tests bound a session object to less than 768
@@ -180,7 +202,8 @@ computed. RC output to a CRSF flight controller is sent from the timer
 interrupt and does not wait for it. Each side computes two scalar
 multiplications per exchange: its key pair, in advance, and the shared secret,
 which the RX starts as soon as it answers a HELLO and the TX as soon as it
-receives REPLY. Both mostly overlap the radio transfer of the messages.
+receives REPLY. The RX does both mostly while messages are on their way. The TX
+needs the shared secret for its answer to a REPLY.
 
 ### Reboot recovery
 
@@ -215,17 +238,15 @@ state with every output (see Boot entropy).
 
 - OTA type `0b11` carries session fragments with the stock outer CRC. The CRC
   detects corruption; only the complete HMAC-authenticated message can install
-  keys. An index of 15 denotes an idle envelope, for a slot with nothing to send.
-  These packets never enter RC/data dispatch. Standard and full-resolution packet
-  sizes are unchanged.
+  keys. An index of 15 denotes an idle envelope. From an RX it asks for keys. These
+  packets never enter RC/data dispatch. Standard and full-resolution packet sizes are
+  unchanged.
 - Each retransmission rotates its starting fragment to avoid repeatedly losing
   the same fragment under periodic loss.
 - Each end says which fragments of the other end's message have come in, and the
   other end then leaves those out. That stands in the last two bytes of an idle
   envelope: the transfer ID in the upper four bits, then one bit per fragment. An
-  RX without keys sends it in every telemetry slot until it answers. An RX that
-  has keys but gets no RC on them any more takes every other telemetry slot for
-  it: the TX may have restarted, and then telemetry says nothing to it. A TX that
+  RX that asks for keys sends it in every telemetry slot until it answers. A TX that
   gets a REPLY takes every other frame of its HELLO.
   Nothing vouches for an envelope. So it counts for one round of fragments only,
   and even then one frame in seven takes all of them in turn. A wrong envelope
@@ -234,42 +255,38 @@ state with every output (see Boot entropy).
   the main loop consumes at most one incoming fragment per iteration. Handshake
   HMAC/HKDF runs outside the shared critical section. Key publication, counters,
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
-- TX starts at boot and normally retries after ten seconds. If the first six
-  fragments of one REPLY arrive in order in the last half second, the TX
-  waits up to another 440 ms for the rest. At 25 Hz with 1:2 telemetry, the
-  remaining five fragments need 400 ms. This wait cannot repeat within an
-  attempt. A partial message never authenticates the peer or installs keys.
-  An explicit restart still takes priority.
-  Once the RX answers a HELLO, CONFIRM and READY get at least three seconds
-  before that retry, even when the HELLO took most of the ten: after a TX reboot
-  at 25Hz, the RX needs seconds to resync before it hears anything. Only the
-  first REPLY to a HELLO moves the retry, so repeated ones cannot hold it off.
-  Losing the downlink does not end a session: like stock ELRS, the TX keeps
-  sending RC. When the RX reports having no keys (an idle session envelope
-  and no accepted encrypted downlink for one second, e.g. after an RX reboot),
-  the TX starts a new exchange but keeps its current keys and RC until an
-  authenticated REPLY arrives, because idle envelopes carry no
-  authentication. Sixteen idle envelopes in a row after the TX sent CONFIRM
-  mean the RX lost the exchange (rebooted before CONFIRM arrived), so the TX
-  starts over at once instead of waiting for the ten-second retry. A live RX
-  repeats REPLY or READY, and any of its fragments resets that run. Whole
-  messages of another exchange after CONFIRM, 32 fragments of them with none of
-  this exchange in between, mean that the RX has moved on, and the TX starts
-  over too. An RX that finished an exchange the TX had dropped repeats its READY;
-  without authenticated downlink, a READY that is not the current session's
-  starts a new exchange. If authenticated downlink still arrives on the current
-  keys when the ten-second retry is due after CONFIRM, the TX gives up that
-  exchange and resumes RC. Counter exhaustion restarts negotiation and suspends
-  application traffic. No plaintext or persistent-master-key data fallback exists.
-- Every loop gives pending X25519 work about 0.2 ms. A TX exchange sends HELLO
-  once its key pair is computed; a probe keeps the current keys and RC, and
-  its probe state, while it waits. A probe that starts over has dropped its
-  previous exchange, so it stops sending that exchange's messages at once: an
-  RX that completed it would switch to keys the TX no longer has. Authenticated
-  downlink while it waits ends the probe.
-- RX repeats READY until authenticated uplink proves the TX received it. Repeated
-  confirmations never reinstall keys. HELLO replies are limited to one in 16
-  downlink opportunities while the RX has recent authenticated traffic.
+- TX starts at boot and sends a new HELLO for any RX every ten seconds until an
+  attempt completes. If the first six fragments of one REPLY arrive in order in the
+  last half second, the TX waits up to another 440 ms for the rest. At 25 Hz with 1:2
+  telemetry, the remaining five fragments need 400 ms. This wait cannot repeat within
+  an attempt. A partial message never authenticates the peer or installs keys. An
+  explicit restart still takes priority. A whole REPLY starts the ten seconds again.
+- Losing the downlink does not end a session: like stock ELRS, the TX keeps sending
+  RC. An RX without good keys, e.g. after a reboot, sends idle envelopes, and the TX
+  starts an exchange with that RX. It keeps its current key meanwhile and sends RC in
+  every other slot, because idle envelopes carry no authentication. In Wide mode the
+  slot decides which switch goes with the sticks. So a frame doesn't take a slot whose
+  switch had to give way to a frame the last time. An exchange beside a running session
+  ends when the called RX is not heard for two seconds, ten seconds after its last
+  progress, or when the RX that has the telemetry was the one called and its telemetry
+  is back.
+- Four idle envelopes in a row after the TX sent CONFIRM or GRANT mean the RX lost
+  the exchange (rebooted before that message arrived), so the TX starts over at once.
+  A live RX repeats REPLY or READY, and any of its fragments resets that run. Whole
+  messages of another exchange after that, 13 fragments of them with none of this
+  exchange in between, mean that the RX has moved on, and the TX starts over too. If
+  the TX is not in an exchange, a fragment of a message that is not a READY starts a
+  new one, so an RX that still answers an earlier call is not left waiting. Counter
+  exhaustion restarts negotiation and suspends application traffic. No plaintext or
+  persistent-master-key data fallback exists.
+- Every loop gives pending X25519 work about 0.2 ms. The TX sends a HELLO once its key
+  pair is computed, and the answer to a REPLY once the shared secret is. RC goes on
+  meanwhile for the RXs that have its key.
+- RX repeats REPLY as long as fragments of the TX come in, and READY until four valid
+  packets in a row prove that the TX received it. It stops after five seconds without
+  such fragments or packets. Repeated confirmations never reinstall keys. HELLO replies
+  are limited to one in 16 downlink opportunities while the RX has recent authenticated
+  traffic. An RX that hears the TX but no valid packet for a second asks for keys.
 - Negotiation uses telemetry 1:2. Encrypted mode requires a return channel:
   telemetry Off/Disarmed-Off becomes 1:16, as do configured ratios with more than
   500 ms between opportunities. RX Force Telemetry Off is ignored in encrypted
@@ -284,10 +301,10 @@ state with every output (see Boot entropy).
   A new connection that has no such data yet ends 2.5 s after the last SYNC (4 s
   at 25 Hz). There a whole handshake message that fits the exchange counts like a
   SYNC, so that an RX does not give up an exchange that makes progress. Fragments
-  that fit together keep the connection too, for half that time after the last
-  one. The RX answers at telemetry 1:2 until it has keys, even if it missed the
-  SYNC that said so.
-  Installing a new session clears channel assembly to avoid mixing old channels.
+  that fit together and envelopes of the TX keep the connection too, for half that
+  time after the last one. The RX answers at telemetry 1:2 until it has keys, even if
+  it missed the SYNC that said so.
+  Installing a new uplink key clears channel assembly to avoid mixing old channels.
 - Counter acquisition requires three distinct authenticated packets with the
   same distance to the own slot count. Fewer than sixteen failing packets in a
   row between them don't start it over: in a deep fade three good packets in a row
@@ -299,7 +316,100 @@ state with every output (see Boot entropy).
   packet matches some count by chance now and then. Sixteen failing packets in a
   row start the search again. A packet that fits the expected count is still
   accepted at once, until the count itself may be wrong: after a disconnect, a rate
-  change or a SYNC that moves the slot clock.
+  change or a SYNC that moves the slot clock. A new key comes with its count, so the
+  first packet that fits it is good. After a SYNC that shows that the TX has restarted,
+  three packets have to agree: one that fits the old key is only chance.
+
+## More than one receiver
+
+Several receivers may share one phrase, for example those in all aircraft of one pilot.
+As in stock ExpressLRS, every one that hears the TX gets the sticks. So a second aircraft
+that is switched on near the TX takes nothing away from the one in the air. With separate
+keys for each RX, the TX would have to choose one, and it can't: an RX that it doesn't hear
+may be switched off, or it may be flying out of telemetry range.
+
+**One key for the TX's packets.** The first RX after a start of the TX makes that key
+together with the TX (CONFIRM), and any other one gets the same key (GRANT). It is only in
+RAM and stays until the TX restarts or its count runs out. One exception makes a restart
+of the aircraft as short as possible: if the only RX that ever had the key comes back
+without any keys, the TX makes a new one. While a key stays, its count never goes back. An RX
+takes only packets with a later count than the one in its CONFIRM or GRANT, and if it already
+has the key, it keeps its replay history.
+
+**One telemetry key per RX and exchange.** Every RX has a 32-bit ID: bytes 12..15 of the
+HMAC-SHA-256 of ASCII `MurmurLRS/receiver/v1` and the chip's address, keyed with the PSK. It is
+part of the exchange, and with it goes into the telemetry key. The lower half is the short ID,
+which is never 0. It tells receivers apart and proves nothing.
+
+**One RX at a time sends telemetry**, at first the one that answered first. It keeps that until
+the TX hasn't heard it for six seconds. The others are quiet and have control. An envelope tells
+them:
+
+```
+byte 0       index = 15
+bytes 1..3   from an RX: its short ID and a zero
+             from the TX: 22 bits of the tag of READY in the session whose telemetry it reads,
+             then a bit that is set if it hears nobody, and one that is always set
+bytes 4..5   which fragments have come in, see above
+```
+
+The TX sends one every second while there is more than one RX, while it hears nobody, and in the
+first minute after an exchange if no telemetry slot was free for a second. An RX with another
+telemetry key is quiet then, or asks for an exchange if the TX hears nobody.
+
+**Free telemetry slots.** An RX without keys has to be heard beside the one with the telemetry, so
+some slots are free for it. Both ends know which, without a message:
+
+| | Free slots | Telemetry ratio |
+| --- | --- | --- |
+| One RX | the next odd one after a SYNC; also after an envelope if none was free for a second | as set. One step faster while the last two slots brought nothing, if it is slower than 1:16 |
+| More than one RX | every other one | one step faster than set, at least 1:16 |
+| Thirty seconds after the TX's first exchange | every other one | one step faster than set, at least 1:8 |
+
+Only slots with an odd number are ever free (packet count divided by the ratio). In regions with few
+channels a SYNC comes before every telemetry slot, and the RX with the telemetry keeps the others.
+
+The third line is for the other RXs that need the new key. One that was connected first has to
+notice that the TX has restarted, and the TX may hear it badly. The line doesn't apply if the first
+one had keys and has met no other RX: then the TX has restarted in flight, and that RX is the only
+one. After the thirty seconds the second line applies if there is another RX.
+An RX ignores whatever it hears in a slot that it leaves free, so the telemetry of one RX can't
+become a stick frame of another one. While the TX talks to one RX, the others also leave the next
+two slots free. For a minute after an exchange, and while there is more than one RX, SYNC goes out
+as often as without a link. Each one takes the next slot of the hop, because an RX that is a slot
+behind may have its telemetry slot at the time of the last one. None comes 16 slots after the last
+one: in Wide mode it would take one of the two slots of a switch for good, and telemetry may have
+the other one.
+
+**RXs that the TX hears equally well** drown each other out when they ask at the same time. So one
+that has asked in vain for some time leaves out slots at random: whole blocks of 16 during an
+exchange, so that the eleven fragments of a REPLY fit into one, and single slots at slower ratios.
+It is one in four if the RX has met another one. Else it is one in eight, and one in four only after
+sixteen times as long, because an RX that is alone and hard to hear loses time by it.
+
+**Team race.** An RX that is not selected sends no telemetry. While it needs a key, it does.
+Otherwise it would never get the new key after a restart of the TX, and never see that it is selected.
+
+**Dynamic power.** With more than one RX the TX uses the configured power, because the one that flies
+may be another one than the one whose telemetry it reads. In the first minute after an exchange the
+power doesn't go down.
+
+Limits:
+
+- All aircraft that are switched on react to the sticks and to the arm switch, as in stock ExpressLRS.
+  Switch off those that you don't fly, or give them different Model Match numbers.
+- If the TX doesn't hear the aircraft in the air for six seconds, telemetry comes from another RX that
+  is on, until the TX doesn't hear that one any more.
+- Commands from the Lua script, such as the one for receiver Wi-Fi, reach every RX that is on.
+  Stock ExpressLRS does the same.
+- In a team race, the sticks change over at once and telemetry after six to eight seconds.
+- With more than one RX, one slot in 16 is for telemetry instead of one in 64 or 128. In the first
+  thirty seconds after a start of both ends it is one in eight.
+- After a restart of the TX, a packet rate that is picked before all RXs are connected again leaves
+  the others at the old rate. They come back when the old rate is picked again.
+- With more than one RX and 30% packet loss, an RX can take 40 s to get its keys at 25 Hz.
+- Someone who can read the memory of one running RX can read all stick packets since the TX was
+  switched on.
 
 ## Boot entropy
 
@@ -411,7 +521,8 @@ abandoned exchange, sliced work in the session and the link adapter, and a scan
 of both session objects after activation for any eight bytes in a row of the
 ephemeral or shared secrets. Link adapter tests cover a probe that starts over
 while its key pair is computed, a REPLY that crosses the retry deadline,
-an incomplete REPLY and an explicit restart during that wait. CI additionally runs AddressSanitizer
+an incomplete REPLY and an explicit restart during that wait, and a TX with up to
+three RXs through random restarts and signal losses. CI additionally runs AddressSanitizer
 and UndefinedBehaviorSanitizer on the core and recovery adapter. The separate
 `test_murmur_ota` suite drives the production CRC/AEAD and session mailbox hooks.
 

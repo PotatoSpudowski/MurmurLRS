@@ -9,9 +9,11 @@ const uint8_t version = 2;
 const char authDomain[] = "MurmurLRS/session-auth/v2";
 const char upDomain[] = "MurmurLRS/session-key/v2/uplink";
 const char downDomain[] = "MurmurLRS/session-key/v2/downlink";
+const char maskDomain[] = "MurmurLRS/session-key/v2/mask";
+const char receiverDomain[] = "MurmurLRS/receiver/v1";
 // Message layout: version, type, exchange (TX public key, RX public key, reply
-// number), tag.
-const size_t kTx = 2, kTag = 70;
+// number and flags, RX ID), tag, grant.
+const size_t kTx = 2, kTag = 71, kGrant = 87;
 
 bool equal(const uint8_t *a, const uint8_t *b, size_t length)
 {
@@ -34,6 +36,33 @@ void swapBytes(uint8_t *a, uint8_t *b, size_t length)
     }
 }
 
+// The last five bytes of an exchange: the reply number in the upper six bits of the first one, then a bit that is
+// set if the RX has met another one, and one that is set if it has no keys at all. In the other four the RX's ID.
+// A HELLO for one RX has the short ID in the same place, and zeros around it.
+const size_t kNumber = 64;
+
+void put32(uint8_t out[4], uint32_t value)
+{
+    for (size_t i = 0; i < 4; ++i) out[i] = value >> 8 * i;
+}
+
+uint32_t get32(const uint8_t in[4])
+{
+    uint32_t value = 0;
+    for (size_t i = 0; i < 4; ++i) value |= static_cast<uint32_t>(in[i]) << 8 * i;
+    return value;
+}
+
+void putReceiver(uint8_t *exchange, uint32_t id)
+{
+    put32(exchange + kNumber + 1, id);
+}
+
+uint32_t getReceiver(const uint8_t *exchange)
+{
+    return get32(exchange + kNumber + 1);
+}
+
 // The field arithmetic leaves limbs of its last values, at the end of a shared
 // secret the secret itself, in the stack frames it used below the caller. Once
 // a computation ends, overwrite more stack than its deepest call chain uses.
@@ -44,12 +73,13 @@ __attribute__((noinline)) void scrubStack()
     for (size_t i = 0; i < 256; ++i) words[i] = 0;
 }
 
-void tag(const uint8_t key[16], const uint8_t message[kTag], uint8_t out[16])
+void tag(const uint8_t key[16], const uint8_t message[MurmurSession::MessageSize], uint8_t out[16])
 {
     SHA256 hash;
     hash.resetHMAC(key, 16);
     hash.update(authDomain, sizeof(authDomain) - 1);
     hash.update(message, kTag);
+    if (message[1] == 3 || message[1] == 5) hash.update(message + kGrant, MurmurSession::GrantSize); // CONFIRM, GRANT
     hash.finalizeHMAC(key, 16, out, 16);
 }
 }
@@ -76,10 +106,10 @@ void murmur_hkdf_sha256_32(const uint8_t *salt, size_t saltLength,
     clean(prk);
 }
 
-MurmurSession::MurmurSession(bool isTx, const uint8_t master[16], Random random, void *context)
+MurmurSession::MurmurSession(bool isTx, const uint8_t master[16], Random random, void *context, uint32_t receiver)
     : isTx_(isTx), active_(false), haveSpare_(false), phase_(Idle),
       pair_(NoPair), job_(NoJob), haveShared_(false), finish_(false), failed_(false),
-      noEntropy_(false), random_(random), randomContext_(context)
+      noEntropy_(false), receiver_(receiver), random_(random), randomContext_(context)
 {
     memcpy(master_, master, 16);
     memset(pending_, 0, sizeof(pending_));
@@ -91,13 +121,46 @@ MurmurSession::MurmurSession(bool isTx, const uint8_t master[16], Random random,
     memset(shared_, 0, sizeof(shared_));
     memset(uplink_, 0, sizeof(uplink_));
     memset(downlink_, 0, sizeof(downlink_));
+    memset(grant_, 0, sizeof(grant_));
 }
 
 MurmurSession::~MurmurSession()
 {
     clean(master_); clean(pending_); clean(completed_);
     clean(spare_); clean(secret_); clean(public_); clean(peer_); clean(shared_);
-    clean(uplink_); clean(downlink_);
+    clean(uplink_); clean(downlink_); clean(grant_);
+}
+
+uint32_t MurmurSession::receiverId(const uint8_t master[16], const void *chip, size_t length)
+{
+    SHA256 hash;
+    uint8_t out[16];
+    hash.resetHMAC(master, 16);
+    hash.update(receiverDomain, sizeof(receiverDomain) - 1);
+    hash.update(chip, length);
+    hash.finalizeHMAC(master, 16, out, sizeof(out));
+    if (!out[12] && !out[13]) out[12] = 1;
+    return get32(out + 12);
+}
+
+uint32_t MurmurSession::sender(const uint8_t reply[MessageSize])
+{
+    return getReceiver(reply + kTx);
+}
+
+uint32_t MurmurSession::peer() const
+{
+    return getReceiver(pending_);
+}
+
+bool MurmurSession::keyless() const
+{
+    return pending_[kNumber] & 1;
+}
+
+bool MurmurSession::alone() const
+{
+    return !(pending_[kNumber] & 3);
 }
 
 bool MurmurSession::fresh(uint8_t out[16])
@@ -160,7 +223,7 @@ void MurmurSession::speculate(const uint8_t txPublic[32])
     beginShared(txPublic);
 }
 
-// TX: leave the pending exchange. Its key pair is never used again.
+// Leave the pending exchange. Its key pair is never used again.
 void MurmurSession::dropExchange()
 {
     if (pair_ == PairInUse) {
@@ -190,10 +253,25 @@ void MurmurSession::message(Type type, const uint8_t exchange[kExchange], uint8_
     out[0] = version;
     out[1] = type;
     memcpy(out + kTx, exchange, kExchange);
+    if (type == Confirm || type == Grant) memcpy(out + kGrant, grant_, GrantSize);
+    else memset(out + kGrant, 0, GrantSize);
     tag(master_, out, out + kTag);
 }
 
-uint8_t MurmurSession::start(uint8_t out[MessageSize])
+void MurmurSession::getUplink(uint8_t key[16]) const
+{
+    memcpy(key, uplink_, 16);
+}
+
+uint32_t MurmurSession::sessionTag() const
+{
+    uint8_t ready[MessageSize];
+    message(Ready, completed_, ready);
+    const uint32_t id = (ready[kTag] | ready[kTag + 1] << 8 | static_cast<uint32_t>(ready[kTag + 2]) << 16) & ((1u << TagBits) - 1);
+    return id ? id : 1;
+}
+
+uint8_t MurmurSession::start(uint8_t out[MessageSize], uint16_t to)
 {
     if (!isTx_) return Ignored;
     if (pair_ != PairReady) {
@@ -205,6 +283,7 @@ uint8_t MurmurSession::start(uint8_t out[MessageSize])
     pair_ = PairInUse;
     memcpy(pending_, public_, 32);
     memset(pending_ + 32, 0, kExchange - 32);
+    putReceiver(pending_, to);
     phase_ = HelloSent;
     message(Hello, pending_, out);
     return Send;
@@ -214,41 +293,76 @@ bool MurmurSession::retry(uint8_t out[MessageSize]) const
 {
     if (phase_ == HelloSent) message(Hello, pending_, out);
     else if (phase_ == ReplySent) message(Reply, pending_, out);
-    else if (phase_ == ConfirmSent) message(Confirm, pending_, out);
+    else if (phase_ == ConfirmSent) message(confirm_, pending_, out);
     else return false;
     return true;
 }
 
-// Both sides have proven this exchange, which is pending_. It activates once the
+// Bytes that only the two ends of this exchange can make: from the X25519 shared secret and the PSK together,
+// salted with the whole exchange, which is both public keys, the reply number and the RX ID.
+void MurmurSession::derive(const char *domain, size_t length, uint8_t key[16]) const
+{
+    uint8_t ikm[48], out[32];
+    memcpy(ikm, shared_, 32);
+    memcpy(ikm + 32, master_, 16);
+    murmur_hkdf_sha256_32(pending_, kExchange, ikm, sizeof(ikm), reinterpret_cast<const uint8_t *>(domain), length, out);
+    memcpy(key, out, 16);
+    clean(out);
+    clean(ikm);
+}
+
+// TX: the shared secret with the RX that has replied is there.
+uint8_t MurmurSession::answer(uint8_t out[MessageSize])
+{
+    phase_ = ConfirmSent;
+    memset(grant_, 0, sizeof(grant_));
+    if (renew_) {
+        // A new key starts with the count of our present slot
+        derive(upDomain, sizeof(upDomain) - 1, uplink_);
+        count_ &= 0xFF;
+        flags_ &= ~Mute;
+    } else {
+        derive(maskDomain, sizeof(maskDomain) - 1, grant_);
+        for (size_t i = 0; i < 16; ++i) grant_[i] ^= uplink_[i];
+    }
+    put32(grant_ + 16, count_);
+    grant_[GrantSize - 1] = flags_;
+    confirm_ = renew_ ? Confirm : Grant;
+    message(confirm_, pending_, out);
+    return Send | (renew_ ? NewUplink : 0);
+}
+
+// RX: both sides have proven this exchange, which is pending_. It activates once the
 // shared secret is computed: now, or when work() finishes it. Until then pending_
 // stays as it is: no HELLO or other CONFIRM can take its place (see receive()).
-uint8_t MurmurSession::complete(const uint8_t exchange[kExchange], uint8_t out[MessageSize])
+uint8_t MurmurSession::complete(uint8_t out[MessageSize])
 {
-    const uint8_t *peer = isTx_ ? exchange + 32 : exchange;
-    if (!equal(peer_, peer, 32) || (job_ != SharedJob && !haveShared_ && !failed_))
-        beginShared(peer);
+    if (!equal(peer_, pending_, 32) || (job_ != SharedJob && !haveShared_ && !failed_))
+        beginShared(pending_);
     if (failed_) return Ignored;
-    if (haveShared_) return activate(exchange, out);
+    if (haveShared_) return activate(out);
     finish_ = true;
     return Busy;
 }
 
-uint8_t MurmurSession::activate(const uint8_t exchange[kExchange], uint8_t out[MessageSize])
+uint8_t MurmurSession::activate(uint8_t out[MessageSize])
 {
-    // Keys come from the X25519 shared secret and the PSK together, salted with
-    // the whole exchange: both public keys and the reply number.
-    uint8_t ikm[48], key[32];
-    memcpy(ikm, shared_, 32);
-    memcpy(ikm + 32, master_, 16);
-    murmur_hkdf_sha256_32(exchange, kExchange, ikm, sizeof(ikm),
-        reinterpret_cast<const uint8_t *>(upDomain), sizeof(upDomain) - 1, key);
-    memcpy(uplink_, key, 16);
-    murmur_hkdf_sha256_32(exchange, kExchange, ikm, sizeof(ikm),
-        reinterpret_cast<const uint8_t *>(downDomain), sizeof(downDomain) - 1, key);
-    memcpy(downlink_, key, 16);
-    clean(key);
-    clean(ikm);
-    memmove(completed_, exchange, kExchange);
+    bool same = false;
+    if (!isTx_) {
+        uint8_t up[16];
+        if (confirm_ == Confirm) derive(upDomain, sizeof(upDomain) - 1, up);
+        else {
+            derive(maskDomain, sizeof(maskDomain) - 1, up);
+            for (size_t i = 0; i < 16; ++i) up[i] ^= grant_[i];
+        }
+        met_ |= says(Several);
+        same = active_ && equal(up, uplink_, 16);
+        memcpy(uplink_, up, 16);
+        clean(up);
+        count_ = get32(grant_ + 16);
+    }
+    derive(downDomain, sizeof(downDomain) - 1, downlink_);
+    memcpy(completed_, pending_, kExchange);
     // Forward secrecy: nothing that could derive these keys again outlives the
     // exchange. The next key pair is computed fresh.
     clean(secret_); clean(public_); clean(peer_); clean(shared_);
@@ -263,7 +377,7 @@ uint8_t MurmurSession::activate(const uint8_t exchange[kExchange], uint8_t out[M
     haveSpare_ = false;
     if (isTx_) return Activated;
     message(Ready, completed_, out);
-    return Send | Activated;
+    return Send | Activated | (same ? 0 : NewUplink);
 }
 
 bool MurmurSession::getKeys(uint8_t uplink[16], uint8_t downlink[16]) const
@@ -316,15 +430,15 @@ uint8_t MurmurSession::work(uint16_t ops, uint8_t out[MessageSize])
         finish_ = false;
         return Ignored;
     }
-    if (!finish_) return Ignored;
-    return activate(pending_, out);
+    if (isTx_ ? phase_ != Answering : !finish_) return Ignored;
+    return isTx_ ? answer(out) : activate(out);
 }
 
 uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[MessageSize])
 {
     if (length != MessageSize || in[0] != version) return Ignored;
     const uint8_t type = in[1];
-    if (isTx_ ? (type != Reply && type != Ready) : (type != Hello && type != Confirm))
+    if (isTx_ ? (type != Reply && type != Ready) : (type != Hello && type != Confirm && type != Grant))
         return Ignored;
     uint8_t expected[16];
     tag(master_, in, expected);
@@ -335,7 +449,8 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
     if (zero(transcript, 32)) return Ignored;
 
     if (!isTx_ && type == Hello) {
-        if (!zero(transcript + 32, kExchange - 32)) return Ignored;
+        const uint32_t to = getReceiver(transcript);
+        if (!zero(transcript + 32, kNumber + 1 - 32) || (to && to != receiver())) return Ignored;
         if (active_ && equal(transcript, completed_, 32)) return Ignored;
         // A confirmed exchange is completing (its shared secret is being computed):
         // it keeps its place. The TX that confirmed it sends no HELLO meanwhile.
@@ -361,9 +476,14 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
             if (job_ == NoJob && !beginPair()) return EntropyFailed;
             return Busy;
         }
-        // A number may never repeat under one key pair. 2^32 answers without one
-        // completed exchange cannot happen in practice; refuse rather than wrap.
-        if (replies_ == 0xFFFFFFFFu) return Ignored;
+        // A number may never repeat under one key pair. After 63 answers without one
+        // completed exchange, take a new pair and forget what this one has answered.
+        if (replies_ == kMaxReplies) {
+            pair_ = PairInUse;
+            dropExchange();
+            haveSpare_ = false;
+            return beginPair() ? Busy : EntropyFailed;
+        }
         if (phase_ == ReplySent) {
             memcpy(spare_, pending_, kExchange);
             spareAt_ = pendingAt_;
@@ -373,7 +493,8 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
         ++replies_;
         memcpy(pending_, transcript, 32);
         memcpy(pending_ + 32, public_, 32);
-        for (unsigned i = 0; i < 4; ++i) pending_[64 + i] = replies_ >> (8 * i);
+        pending_[kNumber] = replies_ << 2 | met_ << 1 | !active_;
+        putReceiver(pending_, receiver_);
         phase_ = ReplySent;
         speculate(pending_);
         message(Reply, pending_, out);
@@ -383,18 +504,18 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
     if (zero(transcript + 32, 32)) return Ignored;
     if (isTx_ && type == Reply) {
         if (phase_ == ConfirmSent && equal(transcript, pending_, kExchange)) {
-            message(Confirm, pending_, out);
+            message(confirm_, pending_, out);
             return Send;
         }
+        if (phase_ == Answering && equal(transcript, pending_, kExchange)) return Busy;
         if (phase_ != HelloSent || !equal(transcript, pending_, 32)) return Ignored;
         memcpy(pending_ + 32, transcript + 32, kExchange - 32);
-        phase_ = ConfirmSent;
+        phase_ = Answering;
         beginShared(pending_ + 32);
-        message(Confirm, pending_, out);
-        return Send;
+        return Busy;
     }
 
-    if (!isTx_ && type == Confirm) {
+    if (!isTx_ && (type == Confirm || type == Grant)) {
         // An old confirmation may help a peer recover a lost READY, but MUST
         // NOT reinstall keys, reset counters, or replace a newer pending HELLO.
         if (active_ && equal(transcript, completed_, kExchange)) {
@@ -406,11 +527,13 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
         if (finish_) return equal(transcript, pending_, kExchange) ? Busy : Ignored;
         if (spareFresh() && equal(transcript, spare_, kExchange)) swapSpare();
         if (!equal(transcript, pending_, kExchange)) return Ignored;
-        return complete(pending_, out);
+        confirm_ = static_cast<Type>(type);
+        memcpy(grant_, in + kGrant, GrantSize);
+        return complete(out);
     }
 
     if (isTx_ && type == Ready && phase_ == ConfirmSent && equal(transcript, pending_, kExchange))
-        return complete(pending_, out);
+        return activate(out);
     return Ignored;
 }
 
@@ -424,7 +547,7 @@ uint8_t MurmurSession::receiveFramed(const uint8_t in[MessageSize], uint8_t out[
     if (in[1] == Reply) {
         memcpy(full + kTx, pending_, 32);
         result = receive(full, MessageSize, out);
-    } else if (in[1] == Confirm || in[1] == Ready) {
+    } else if (in[1] == Confirm || in[1] == Grant || in[1] == Ready) {
         memcpy(full + kTx, pending_, kExchange);
         result = receive(full, MessageSize, out);
         // A repeated CONFIRM for the active session re-sends READY.
@@ -433,12 +556,17 @@ uint8_t MurmurSession::receiveFramed(const uint8_t in[MessageSize], uint8_t out[
             result = receive(full, MessageSize, out);
         }
         // A CONFIRM for the exchange an old HELLO displaced.
-        if (result == Ignored && !isTx_ && spareFresh() && in[1] == Confirm) {
+        if (result == Ignored && !isTx_ && spareFresh()) {
             memcpy(full + kTx, spare_, kExchange);
             result = receive(full, MessageSize, out);
         }
     } else {
         result = receive(full, MessageSize, out);
+        // The wire leaves out which RX a HELLO is for.
+        if (result == Ignored && !isTx_ && receiver_ && in[1] == Hello) {
+            putReceiver(full + kTx, receiver());
+            result = receive(full, MessageSize, out);
+        }
     }
     clean(full);
     return result;
@@ -449,16 +577,24 @@ uint8_t MurmurSessionFrames::pack(const uint8_t message[MurmurSession::MessageSi
     memset(wire, 0, WireSize);
     memcpy(wire, message, 2);
     switch (message[1]) {
-    case 1: // HELLO: TX public key, tag (the RX public key and number are zero)
+    case 1: // HELLO: TX public key, tag (the RX public key and number are zero, and nothing says which RX it is for)
         memcpy(wire + 2, message + 2, 32);
-        memcpy(wire + 34, message + 70, 16);
+        memcpy(wire + 34, message + kTag, 16);
         return 10;
-    case 2: // REPLY: RX public key, reply number, tag (the TX knows its own key)
-        memcpy(wire + 2, message + 34, 52);
+    case 2: // REPLY: RX public key, reply number and flags, RX ID, tag (the TX knows its own key)
+        memcpy(wire + 2, message + 34, 53);
         return 11;
-    case 3: case 4: // CONFIRM, READY: tag only (both sides know the exchange)
-        memcpy(wire + 2, message + 70, 16);
+    case 3: // CONFIRM: tag, count (one byte is enough for a new key; both sides know the exchange), flags
+        memcpy(wire + 2, message + kTag, 16);
+        wire[18] = message[kGrant + 16];
+        wire[19] = message[kGrant + 20];
         return 4;
+    case 4: // READY: tag
+        memcpy(wire + 2, message + kTag, 16);
+        return 4;
+    case 5: // GRANT: tag, grant
+        memcpy(wire + 2, message + kTag, 16 + MurmurSession::GrantSize);
+        return 8;
     default: // not a handshake message: its first 50 bytes
         memcpy(wire + 2, message + 2, 48);
         return 10;
@@ -470,26 +606,27 @@ void MurmurSessionFrames::unpack(const uint8_t wire[WireSize], uint8_t message[M
     memset(message, 0, MurmurSession::MessageSize);
     memcpy(message, wire, 2);
     switch (wire[1]) {
-    case 1: memcpy(message + 2, wire + 2, 32); memcpy(message + 70, wire + 34, 16); break;
-    case 2: memcpy(message + 34, wire + 2, 52); break;
-    case 3: case 4: memcpy(message + 70, wire + 2, 16); break;
+    case 1: memcpy(message + 2, wire + 2, 32); memcpy(message + kTag, wire + 34, 16); break;
+    case 2: memcpy(message + 34, wire + 2, 53); break;
+    case 3: memcpy(message + kTag, wire + 2, 16); message[kGrant + 16] = wire[18]; message[kGrant + 20] = wire[19]; break;
+    case 4: memcpy(message + kTag, wire + 2, 16); break;
+    case 5: memcpy(message + kTag, wire + 2, 16 + MurmurSession::GrantSize); break;
     default: memcpy(message + 2, wire + 2, 48); break;
     }
 }
 
 uint8_t MurmurSessionFrames::fragments(uint8_t type)
 {
-    return type == 3 || type == 4 ? 4 : type == 2 ? 11 : 10;
+    return type == 3 || type == 4 ? 4 : type == 5 ? 8 : type == 2 ? 11 : 10;
 }
 
-uint8_t MurmurSessionFrames::transferId(const uint8_t wire[WireSize])
+const uint8_t *MurmurSessionFrames::tag(const uint8_t wire[WireSize])
 {
-    // The tag follows the version and type bytes in CONFIRM and READY, the TX
-    // public key in HELLO, and the RX public key and number in REPLY. The RX sends
-    // the same public key in every REPLY until an exchange completes, so the key
-    // cannot give the ID.
+    // It follows the version and type bytes in CONFIRM, READY and GRANT, the TX
+    // public key in HELLO, and the RX public key, number and ID in REPLY. The RX sends
+    // the same public key in every REPLY until an exchange completes.
     const uint8_t type = wire[1];
-    return wire[type == 3 || type == 4 ? 2 : type == 2 ? 38 : 34] & 15;
+    return wire + (type >= 3 && type <= 5 ? 2 : type == 2 ? 39 : 34);
 }
 
 MurmurSessionFrames::MurmurSessionFrames()
@@ -542,9 +679,14 @@ bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
     // wipe the one in progress. Assemble two at once, each holding up to kVotes votes.
     // A frame for a third ID takes a free slot, or takes a vote from both: the message
     // the sender is repeating keeps its slot, a stale one frees it within kVotes
-    // frames. A slot out of votes keeps its fragments until another message claims it.
+    // frames. So does one that nobody has sent for more than a whole pass of another one.
+    // A slot out of votes keeps its fragments until another message claims it.
     Slot *found = nullptr;
-    for (Slot &s : slots_) if (s.id == id && (s.votes || s.have)) found = &s;
+    for (Slot &s : slots_) {
+        if (s.id == id && (s.votes || s.have)) found = &s;
+        else if (s.age < kOld) ++s.age;
+        if (s.age == kOld) s.votes = 0;
+    }
     // Another copy under the ID of a message the session used: a new message that
     // drew the same ID. Start over rather than outvote the old one.
     const uint16_t bit = static_cast<uint16_t>(1) << index;
@@ -568,6 +710,7 @@ bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
         found->votes = 0;
         found->used = false;
     }
+    found->age = 0;
     if (found->votes < kVotes) ++found->votes;
     Slot &slot = *found;
     uint8_t *chunk = slot.data + index * 5, *alt = slot.alt + index * 5;
