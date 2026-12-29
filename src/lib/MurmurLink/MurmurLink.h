@@ -144,7 +144,8 @@ private:
     // and the eleven fragments fit into it. When there are few slots, the TX is not in an exchange with us: a block would
     // take seconds, and any fragment makes the TX call us. So it is single slots then. An RX that has met no other one
     // leaves out half as much: if it is alone and just hard to hear, this only costs time. But three that have never got
-    // through can't know of each other either, so this ends after sixteen times as long.
+    // through can't know of each other either, so this ends after sixteen times as long. Never two rests in a row: an RX
+    // that is alone would be silent for seconds, and of two RXs one is left alone sooner.
     static constexpr uint8_t kBlock = 16; // a power of two
     static constexpr uint8_t kVainEnvelopes = 4, kVainFragments = 44, kLongVain = 16;
     uint16_t vain_ = 0; // slots in which we have asked, up to kLongVain * kVainFragments

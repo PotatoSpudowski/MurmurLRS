@@ -240,7 +240,7 @@ bool ICACHE_RAM_ATTR MurmurLink::rests(uint8_t slot, bool many)
         dice_ ^= dice_ << 5;
         const uint8_t patience = output_ ? kVainFragments : kVainEnvelopes;
         const bool vain = vain_ >= patience;
-        rest_ = vain && !(dice_ & (session_.met() || vain_ >= kLongVain * patience ? 3 : 7));
+        rest_ = vain && !rest_ && !(dice_ % (session_.met() || vain_ >= kLongVain * patience ? 3 : 7));
         if (vain && blocks) startPass(fragments_);
     }
     if (!rest_ && vain_ < kLongVain * kVainFragments) ++vain_;
