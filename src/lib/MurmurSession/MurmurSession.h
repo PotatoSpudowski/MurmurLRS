@@ -121,6 +121,8 @@ public:
                  uint8_t out[MurmurSession::MessageSize]);
     // The session used the message receive() returned last: its slot may be reused.
     void used();
+    // Forget all messages that are not complete.
+    void clear();
     // The last frame was a fragment, and another one of its message is here too. Noise that passed
     // the CRC seldom does that.
     bool fits() const { return fits_; }

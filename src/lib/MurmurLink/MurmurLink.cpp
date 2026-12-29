@@ -260,6 +260,7 @@ void MurmurLink::call(uint32_t now, uint16_t to, bool renew)
         stranger_ = 16;
         if (renew) { ready_ = shared_ = others_ = offered_ = sharing_ = false; mine_ = 0; invalidate_(); }
     }
+    assembler_.clear(); // no part of an older message can belong to the answer, but it may have the same ID
     uint8_t out[MurmurSession::MessageSize];
     noEntropy_ = !(session_.start(out, to) & MurmurSession::Send);
     started_ = true;
