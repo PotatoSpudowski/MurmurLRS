@@ -252,6 +252,12 @@ become a stick frame of another one. While the TX talks to one RX, the others al
 two slots free. For a minute after an exchange, and while there is more than one RX, SYNC goes out
 as often as without a link.
 
+**RXs that the TX hears equally well** drown each other out when they ask at the same time. So one
+that has asked in vain for some time leaves out slots at random: whole blocks of eight during an
+exchange, so that the seven fragments of a REPLY fit into one, and single slots at slower ratios.
+It is one in four if the RX has met another one. Else it is one in eight, and one in four only after
+sixteen times as long, because an RX that is alone and hard to hear loses time by it.
+
 Limits:
 
 - All aircraft that are switched on react to the sticks and to the arm switch, as in stock ExpressLRS.

@@ -95,8 +95,8 @@ template <class L> static L *newLink(int w, void *c, long)
     return w ? new L(false, master, randomBytes, c, installBoth<1>, invalidate<1>)
              : new L(true, master, randomBytes, c, installBoth<0>, invalidate<0>);
 }
-template <class L> static auto usesSlot(L &l, uint8_t slot, int) -> decltype(l.useSlot(slot)) { return l.useSlot(slot); }
-template <class L> static bool usesSlot(L &, uint8_t, long) { return true; }
+template <class L> static auto usesSlot(L &l, uint8_t slot, bool many, int) -> decltype(l.useSlot(slot, many)) { return l.useSlot(slot, many); }
+template <class L> static bool usesSlot(L &, uint8_t, bool, long) { return true; }
 template <class L> static auto busy(const L &l, int) -> decltype(l.busy()) { return l.busy(); }
 template <class L> static bool busy(const L &l, long) { return !l.ready(); }
 template <class L> static auto sendsData(const L &l, bool, int) -> decltype(l.sendsData()) { return l.sendsData(); }
@@ -220,8 +220,8 @@ static Result run(uint64_t seed, double limit, bool noise)
         Frame f;
         f.fill(0);
         if (w) {
-            usesSlot(*link[0], slotNo / period, 0);
-            if (!usesSlot(*link[1], slotNo / period, 0)) continue;
+            usesSlot(*link[0], slotNo / period, period == 2, 0);
+            if (!usesSlot(*link[1], slotNo / period, period == 2, 0)) continue;
         }
         const bool session = link[w]->takeFrame(f.data());
         const bool data = !session && sendsData(*link[w], S[w].keyed, 0);

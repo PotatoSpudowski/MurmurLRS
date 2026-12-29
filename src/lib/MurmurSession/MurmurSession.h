@@ -37,6 +37,7 @@ public:
     static bool keyless(const uint8_t reply[MessageSize]); // whether that RX says that it has no keys at all
     static bool alone(const uint8_t reply[MessageSize]); // or that it had some, and has met no other RX since then
     void meet() { met_ = true; } // RX: a GRANT was for another one
+    bool met() const { return met_; } // RX: there is another one
     uint16_t receiver() const { return receiver_; } // RX: own short ID, 0 for none
     uint8_t receive(const uint8_t *message, size_t length, uint8_t out[MessageSize]);
     // For a message from MurmurSessionFrames: fills the transcript bytes the

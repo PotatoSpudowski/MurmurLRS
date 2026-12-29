@@ -614,6 +614,7 @@ struct Air {
     uint32_t slot = 0, lastSync = 0;
     unsigned rc = 0, fragments = 0, envelopes = 0; // uplink slots
     double loss = 0;
+    double tie = 0; // part of the slots with two senders in which the TX hears neither of them
     uint32_t seed = 1;
     bool chance(double p) { seed = seed * 1664525 + 1013904223; return (seed >> 8) % 1000 < p * 1000; }
     bool lost() { return chance(loss); }
@@ -655,14 +656,16 @@ struct Air {
                 if (x.gap > x.longest) x.longest = x.gap;
             }
         } else {
+            unsigned senders = 0;
             for (int k=1; k<4; ++k) if (e[k].link && e[k].inStep && e[k].link->useSlot(number)) {
                 End &x = e[k];
-                ++x.sent;
+                ++x.sent; ++senders;
                 const bool session = x.link->takeFrame(f);
                 const bool tlm = !session && x.link->sendsData();
                 if (!session && !tlm) x.link->idleFrame(f);
                 if (x.heard && !(x.weak > 0 && chance(x.weak))) { loudest = k; data = tlm; memcpy(from,f,6); }
             }
+            if (senders > 1 && chance(tie)) loudest = 0;
             if (e[0].link) {
                 e[0].link->useSlot(number);
                 if (loudest && !lost()) {
@@ -878,6 +881,23 @@ void test_every_other_slot_is_free_with_several_receivers() {
     TEST_ASSERT_FALSE(air.e[0].link->several());
     for (int k = 0; k < 2; ++k) { air.e[k].link->useSlot(1); TEST_ASSERT_TRUE(air.e[k].link->useSlot(1)); }
 }
+// Two RXs that are equally strong at the TX answer the same HELLO in the same slots, and it hears neither of them, or a
+// mix of both. So they leave out some slots, each one others.
+void test_equally_strong_receivers() {
+    for (double tie : {1., .7, 0.}) {
+        double sum = 0;
+        for (unsigned n = 1; n <= 60; ++n) {
+            Air air(-1); air.slot = n * 1000; // other keys in each round
+            for (int k=0; k<3; ++k) air.on(k);
+            air.seed = n * 7919; air.tie = tie;
+            sum += air.until(6);
+            air.wait(n % 7);
+            air.off(0); air.wait(.5); air.on(0);
+            sum += air.until(6);
+        }
+        TEST_ASSERT_LESS_THAN(240,sum); // 2 s on average
+    }
+}
 // The TX calls an RX that is gone. Without an answer the call ends after 2 s, so that the sticks get all slots.
 void test_call_without_an_answer_ends() {
     Air air; air.until(3); air.wait(31);
@@ -920,7 +940,42 @@ void test_receiver_that_is_not_called_makes_room() {
     TEST_ASSERT_FALSE(t.sends(1));
     unsigned used = 0;
     for (int i=0; i<40; ++i) { t.pass(0,1,1); for (int k=0; k<2; ++k) used += t.link[1]->useSlot(1); }
-    TEST_ASSERT_EQUAL(20,used);
+    TEST_ASSERT_UINT_WITHIN(8,17,used); // it leaves out some of them as well
+}
+// An answer that nobody hears leaves out blocks of eight slots at random, for an RX that is just as strong. When telemetry
+// slots are rare, a block would be seconds of silence for nothing: then it is single slots, also in the middle of a block.
+// It is one in eight, which costs little if there is no other RX, and one in four if nobody has answered for a long time.
+void test_rests_are_short_when_slots_are_rare() {
+    for (int many = 0; many < 2; ++many) {
+        unsigned rests[2] = {}, longest = 0;
+        for (unsigned n = 0; n < 60; ++n) {
+            Table t(n * 1000); t.pass(0,1);
+            for (unsigned slot = 0, rest = 0; slot < 1056; ++slot) {
+                if (t.link[1]->useSlot(slot,many)) { TEST_ASSERT_TRUE(t.sends(1)); rest = 0; continue; }
+                TEST_ASSERT_GREATER_OR_EQUAL(28,slot);
+                if (many && !rest) TEST_ASSERT_EQUAL(0,slot % 8);
+                longest = std::max(longest,++rest);
+                if (slot < 448) ++rests[0];
+                else if (slot >= 640) ++rests[1]; // in between it depends on the rests so far
+            }
+        }
+        TEST_ASSERT_UINT_WITHIN(600,60 * 416 / 8,rests[0]);
+        TEST_ASSERT_UINT_WITHIN(800,60 * 416 / 4,rests[1]);
+        if (many) TEST_ASSERT_GREATER_OR_EQUAL(8,longest); else TEST_ASSERT_LESS_OR_EQUAL(10,longest);
+    }
+    Table t; t.pass(0,1);
+    unsigned goesOn = 0;
+    for (unsigned n = 0, slot = 0; n < 200; ++slot) if (!t.link[1]->useSlot(slot,true) && slot % 8 == 0) { ++n; goesOn += t.link[1]->useSlot(++slot,false); }
+    TEST_ASSERT_GREATER_THAN(120,goesOn);
+    unsigned rests = 0; // of RXs that know of another one: one in four from the start
+    for (unsigned n = 0; n < 40; ++n) {
+        Air air(2); air.until(6); air.wait(2 + n * .1);
+        air.off(0); air.wait(2);
+        MurmurLink &link = *air.e[1].link;
+        link.sync(); air.step(); // the TX is there, but its packets don't fit
+        for (unsigned slot = 0; slot < 50; ++slot) rests += !link.useSlot(slot);
+    }
+    TEST_ASSERT_UINT_WITHIN(100,40 * 50 / 4,rests);
 }
 // An RX answers for 5 s, and longer if it hears that the TX is still at it.
 void test_answer_goes_on_while_the_tx_is_there() {
@@ -1016,6 +1071,7 @@ int main() {
     RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
     RUN_TEST(test_message_shows_that_the_peer_is_there);
     RUN_TEST(test_every_other_slot_is_free_with_several_receivers);
+    RUN_TEST(test_equally_strong_receivers);
     RUN_TEST(test_second_receiver_takes_nothing_from_the_first);
     RUN_TEST(test_unheard_receiver_keeps_the_sticks);
     RUN_TEST(test_telemetry_stays_with_the_first_during_a_fade);
@@ -1027,6 +1083,7 @@ int main() {
     RUN_TEST(test_free_slot_after_sync_and_envelope);
     RUN_TEST(test_call_without_an_answer_ends);
     RUN_TEST(test_receiver_that_is_not_called_makes_room);
+    RUN_TEST(test_rests_are_short_when_slots_are_rare);
     RUN_TEST(test_answer_goes_on_while_the_tx_is_there);
     RUN_TEST(test_envelope_before_ready_means_nothing);
     RUN_TEST(test_good_packet_ends_the_asking);

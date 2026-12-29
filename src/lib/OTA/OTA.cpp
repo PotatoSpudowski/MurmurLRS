@@ -332,7 +332,7 @@ bool ICACHE_RAM_ATTR MurmurPrepareSessionPacket(OTA_Packet_s *packet)
 
 bool ICACHE_RAM_ATTR MurmurUseTelemetrySlot(uint8_t denom)
 {
-    return !murmur_link || murmur_link->useSlot(OtaNonce / denom);
+    return !murmur_link || murmur_link->useSlot(OtaNonce / denom, denom == 2);
 }
 
 bool ICACHE_RAM_ATTR MurmurCompany()

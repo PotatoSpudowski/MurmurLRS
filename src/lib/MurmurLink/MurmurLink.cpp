@@ -9,7 +9,17 @@ portMUX_TYPE murmurMux = portMUX_INITIALIZER_UNLOCKED;
 
 MurmurLink::MurmurLink(bool tx, const uint8_t key[16], MurmurSession::Random random,
                      void *context, Install install, Invalidate invalidate, uint32_t receiver)
-    : session_(tx, key, random, context, receiver), install_(install), invalidate_(invalidate), tx_(tx) {}
+    : session_(tx, key, random, context, receiver), install_(install), invalidate_(invalidate), tx_(tx),
+      dice_(receiver | 1) {}
+
+// Start a whole pass, at the next pass's first fragment: quick changes between messages still cover every
+// fragment instead of always restarting at 0.
+void ICACHE_RAM_ATTR MurmurLink::startPass(uint8_t fragments)
+{
+    const uint8_t pass = (cursor_ + fragments_ - 1) / fragments_;
+    fragments_ = fragments;
+    cursor_ = (pass % fragments) * fragments;
+}
 
 void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
 {
@@ -22,11 +32,10 @@ void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
         // start again at the IDs of its previous session, and a message sent again
         // after another one keeps its ID, so the peer keeps its fragments.
         id_ = wire[2] & 15;
-        // Start a whole pass, at the next pass's first fragment: quick changes between
-        // messages still cover every fragment instead of always restarting at 0.
-        const uint8_t pass = (cursor_ + fragments_ - 1) / fragments_;
-        cursor_ = (pass % fragments) * fragments;
-        fragments_ = pass_ = fragments;
+        memcpy(&dice_, wire + 2, 4);
+        dice_ |= 1;
+        startPass(fragments);
+        pass_ = fragments;
         idleRun_ = strays_ = 0;
     }
     output_ = true;
@@ -189,7 +198,7 @@ void ICACHE_RAM_ATTR MurmurLink::sync()
     free_ = true;
 }
 
-bool ICACHE_RAM_ATTR MurmurLink::useSlot(uint8_t slot)
+bool ICACHE_RAM_ATTR MurmurLink::useSlot(uint8_t slot, bool many)
 {
     MurmurLock lock;
     const bool free = others_ || sharing_ ? slot & 1 : free_;
@@ -201,7 +210,26 @@ bool ICACHE_RAM_ATTR MurmurLink::useSlot(uint8_t slot)
         // Without keys, ask in every fourth of these slots: that message may be from before our restart
         if (!output_ && (!asks() || (++sparse_ & 3))) return false;
     }
-    return output_ || asks() || !(quiet_ || free);
+    if (output_ ? outgoing_[1] == 2 : asks()) return !rests(slot, many);
+    vain_ = 0;
+    return output_ || !(quiet_ || free);
+}
+
+// Under the lock
+bool ICACHE_RAM_ATTR MurmurLink::rests(uint8_t slot, bool many)
+{
+    const bool blocks = output_ && many;
+    if (!blocks || slot % kBlock == 0) {
+        dice_ ^= dice_ << 13;
+        dice_ ^= dice_ >> 17;
+        dice_ ^= dice_ << 5;
+        const uint8_t patience = output_ ? kVainFragments : kVainEnvelopes;
+        const bool vain = vain_ >= patience;
+        rest_ = vain && !(dice_ & (session_.met() || vain_ >= kLongVain * patience ? 3 : 7));
+        if (vain && blocks) startPass(fragments_);
+    }
+    if (!rest_ && vain_ < kLongVain * kVainFragments) ++vain_;
+    return rest_;
 }
 
 // Under the lock

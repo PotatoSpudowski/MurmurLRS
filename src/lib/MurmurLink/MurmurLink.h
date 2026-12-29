@@ -35,8 +35,8 @@ public:
     void ICACHE_RAM_ATTR sync();
     bool ICACHE_RAM_ATTR sendsData() const; // the peer can read our packets
     // Once per telemetry slot. RX: whether it is ours. TX: whether the RX with the telemetry has to send.
-    // slot: its number, the same at both ends
-    bool ICACHE_RAM_ATTR useSlot(uint8_t slot);
+    // slot: its number, the same at both ends. many: the ratio is 1:2, as in an exchange
+    bool ICACHE_RAM_ATTR useSlot(uint8_t slot, bool many = true);
     bool ICACHE_RAM_ATTR busy() const; // an exchange needs many telemetry slots
     bool ICACHE_RAM_ATTR company() const; // TX: an RX that we don't hear may be waiting for us
     bool ICACHE_RAM_ATTR several() const; // TX: there is more than one RX, so one that we don't hear may be flying
@@ -99,6 +99,20 @@ private:
     bool told_ = false; // an envelope came in: we are in step with the TX
     uint8_t run_ = 0; // valid packets since the last fragment
     static constexpr uint8_t kReadyRun = 4;
+    // RXs that are equally strong at the TX drown each other out when they ask at the same time, or their fragments get
+    // mixed up. So one that has asked in vain for some time leaves out every fourth envelope at random, and with a REPLY
+    // every fourth block of slots. All RXs count the slots in the same way: whoever is left alone gets a whole block,
+    // and the seven fragments fit into it. When there are few slots, the TX is not in an exchange with us: a block would
+    // take seconds, and any fragment makes the TX call us. So it is single slots then. An RX that has met no other one
+    // leaves out half as much: if it is alone and just hard to hear, this only costs time. But three that have never got
+    // through can't know of each other either, so this ends after sixteen times as long.
+    static constexpr uint8_t kBlock = 8; // a power of two
+    static constexpr uint8_t kVainEnvelopes = 4, kVainFragments = 28, kLongVain = 16;
+    uint16_t vain_ = 0; // slots in which we have asked, up to kLongVain * kVainFragments
+    bool rest_ = false;
+    uint32_t dice_;
+    bool rests(uint8_t slot, bool many);
+    void startPass(uint8_t fragments);
 
     // Envelope: 15, then from an RX its short ID, and from the TX the tag of the telemetry key that it reads, with
     // these flags above it
