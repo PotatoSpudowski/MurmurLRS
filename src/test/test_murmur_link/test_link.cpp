@@ -43,7 +43,7 @@ struct Pair {
             if (loss && time % 110 == 0) rx->receive(f);
         }
         const bool rxSends = rx->takeFrame(f);
-        if (!rxSends && !rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (!rxSends && !rx->ready()) rx->idleFrame(f);
         if ((rxSends || !rx->ready()) && downlink && (!loss || time % 90 != 0)) {
             tx->receive(f);
             if (loss && time % 130 == 0) tx->receive(f);
@@ -215,7 +215,7 @@ static void rebootRxDuringConfirm(Pair &p) {
             p.rx->receive(f);
         }
         const bool rxSends = p.rx->takeFrame(f);
-        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (!rxSends && !p.rx->ready()) p.rx->idleFrame(f);
         if (rxSends || !p.rx->ready()) p.tx->receive(f);
     }
     TEST_FAIL_MESSAGE("TX never sent CONFIRM");
@@ -428,7 +428,7 @@ void test_overflow_and_malformed_frames_are_bounded() {
     for (unsigned i=0;i<20;++i) p.step();
     p.connect(true);
     TEST_ASSERT_EQUAL(1,rxInstalls);
-    TEST_ASSERT_LESS_THAN(1152,sizeof(MurmurLink));
+    TEST_ASSERT_LESS_OR_EQUAL(1160,sizeof(MurmurLink));
 }
 void test_counter_exhaustion_requests_fresh_session() {
     Pair p; p.connect();
@@ -596,7 +596,7 @@ static unsigned lateReplyFinishesAt(unsigned *rxInstallsOut) {
         if (p.time % 50) continue; // then one frame each way per 50 ms
         if (p.tx->takeFrame(f)) p.rx->receive(f);
         const bool rxSends = p.rx->takeFrame(f);
-        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (!rxSends && !p.rx->ready()) p.rx->idleFrame(f);
         p.tx->receive(f);
     }
     *rxInstallsOut = rxInstalls;
@@ -688,7 +688,7 @@ static uint32_t probeWithLateReady(bool stray, unsigned *hellosAfterConfirm) {
             if (probeAt && t >= 5800) p.rx->receive(f);
         }
         const bool rxSends = p.rx->takeFrame(f);
-        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (!rxSends && !p.rx->ready()) p.rx->idleFrame(f);
         if (rxSends) rxId = f[0] >> 4;
         const bool fade = rxKeyed && t < 10500;
         if ((rxSends || !p.rx->ready()) && !fade) p.tx->receive(f);
@@ -720,7 +720,7 @@ void test_stray_message_is_forgotten_once_the_exchange_completes() {
             p.rx->receive(f);
         }
         const bool rxSends = p.rx->takeFrame(f);
-        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (!rxSends && !p.rx->ready()) p.rx->idleFrame(f);
         if (rxSends) rxId = f[0] >> 4;
         if (rxSends || !p.rx->ready()) p.tx->receive(f);
         if (confirmed && !strayDone) { strayReady(p, rxId); strayDone = true; }
@@ -814,6 +814,233 @@ void test_message_shows_that_the_peer_is_there() {
     TEST_ASSERT_EQUAL(MurmurLink::Message,last); // CONFIRM
 }
 
+// Each end tells the other which fragments have come in, and the other one sends the rest first.
+// A bit per fragment of HELLO that the TX sends in so many frames:
+static unsigned sentBy(MurmurLink &link, unsigned frames, unsigned *envelopes = nullptr) {
+    unsigned sent = 0;
+    uint8_t f[6];
+    for (unsigned i=0; i<frames; ++i) {
+        TEST_ASSERT_TRUE(link.takeFrame(f));
+        if (f[0] != 15) sent |= 1 << (f[0] & 15);
+        else if (envelopes) ++*envelopes;
+    }
+    return sent;
+}
+struct Hello : Pair {
+    static constexpr unsigned kAll = 0x3FF, kLength = 10;
+    uint8_t frames[kLength][6]; // by index
+    Hello() {
+        for (unsigned got=0; got!=kAll; time += 10) {
+            TEST_ASSERT_LESS_THAN(1000,time);
+            uint8_t f[6];
+            tx->poll(time);
+            if (tx->takeFrame(f)) { memcpy(frames[f[0] & 15],f,6); got |= 1 << (f[0] & 15); }
+        }
+    }
+    void hears(unsigned fragments) {
+        for (unsigned i=0; i<kLength; ++i) if (fragments >> i & 1) { rx->receive(frames[i]); rx->poll(time); }
+    }
+    void tells() { uint8_t f[6]; rx->idleFrame(f); TEST_ASSERT_EQUAL(15,f[0]); tx->receive(f); }
+};
+void test_missing_fragments_come_first() {
+    Hello p;
+    p.hears(0x2F7);
+    p.tells();
+    // One frame in seven goes on in turn, in case the envelope was wrong.
+    TEST_ASSERT_LESS_OR_EQUAL(2,__builtin_popcount(sentBy(*p.tx,Hello::kLength) & ~0x108));
+    TEST_ASSERT_EQUAL(Hello::kAll,sentBy(*p.tx,2*Hello::kLength)); // that was for one round
+    for (unsigned i=0; i<20; ++i) { // for as long as it says so
+        p.tells();
+        const unsigned sent = sentBy(*p.tx,2);
+        TEST_ASSERT_TRUE(sent & 0x108);
+    }
+    p.hears(0x108); // now it has the whole HELLO
+    p.rx->poll(p.time);
+    // The RX sends its REPLY until the TX has all of it, and here the TX says what is missing. While
+    // it does so, half of its frames are still the HELLO: the REPLY may be an old one.
+    uint8_t f[6];
+    unsigned told = 0;
+    for (unsigned i=0; i<11; ++i) {
+        TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+        TEST_ASSERT_NOT_EQUAL(15,f[0]);
+        if (i % 3) continue;
+        p.tx->receive(f); p.tx->poll(p.time);
+        told |= 1 << (f[0] & 15);
+    }
+    unsigned envelopes = 0;
+    TEST_ASSERT_EQUAL(Hello::kAll,sentBy(*p.tx,60,&envelopes));
+    TEST_ASSERT_EQUAL(30,envelopes);
+    do TEST_ASSERT_TRUE(p.tx->takeFrame(f)); while (f[0] != 15);
+    p.rx->receive(f);
+    TEST_ASSERT_LESS_OR_EQUAL(2,__builtin_popcount(sentBy(*p.rx,7) & told));
+    p.connect();
+}
+// What an envelope says is about one message. It ends with that message, also halfway in a round.
+void test_next_message_starts_with_all_its_fragments() {
+    Hello p;
+    p.hears(0x0FF); p.tells();
+    p.hears(0x300); p.rx->poll(p.time);
+    uint8_t f[6];
+    for (unsigned i=0; i<11; ++i) { TEST_ASSERT_TRUE(p.rx->takeFrame(f)); p.tx->receive(f); p.tx->poll(p.time); }
+    p.tx->poll(p.time);
+    TEST_ASSERT_EQUAL(15,sentBy(*p.tx,4)); // CONFIRM
+    // A new HELLO doesn't share its slots with news about the REPLY to the old one.
+    Hello q;
+    q.hears(Hello::kAll); q.rx->poll(q.time);
+    TEST_ASSERT_TRUE(q.rx->takeFrame(f)); q.tx->receive(f); q.tx->poll(q.time);
+    unsigned envelopes = 0;
+    sentBy(*q.tx,20,&envelopes); TEST_ASSERT_EQUAL(10,envelopes);
+    q.tx->poll(q.time += 11000); q.tx->poll(q.time);
+    TEST_ASSERT_EQUAL(Hello::kAll,sentBy(*q.tx,20,&envelopes)); TEST_ASSERT_EQUAL(10,envelopes);
+}
+// The TX starts over while the RX still answers the HELLO before. That REPLY is of no use, so the new
+// HELLO keeps all of its slots. The answer to the new one is news again.
+void test_reply_to_an_earlier_hello_is_no_news() {
+    for (int restart=0; restart<2; ++restart) {
+        Hello p;
+        p.hears(Hello::kAll); p.rx->poll(p.time);
+        uint8_t f[6], old[6];
+        TEST_ASSERT_TRUE(p.rx->takeFrame(old));
+        unsigned envelopes = 0;
+        if (restart) {
+            p.bootTx(); p.tx->poll(p.time); p.tx->poll(p.time);
+            sentBy(*p.tx,3);
+            p.tx->receive(old); p.tx->poll(p.time);
+        } else { // the 10 s are over, and the TX has heard of it before
+            p.tx->receive(old); p.tx->poll(p.time);
+            sentBy(*p.tx,20,&envelopes); TEST_ASSERT_EQUAL(10,envelopes);
+            p.tx->poll(p.time += 11000); p.tx->poll(p.time);
+            envelopes = 0;
+        }
+        TEST_ASSERT_EQUAL(Hello::kAll,sentBy(*p.tx,20,&envelopes));
+        TEST_ASSERT_TRUE(p.rx->takeFrame(old));
+        p.tx->receive(old); p.tx->poll(p.time);
+        for (unsigned i=0; i<20; ++i) {
+            TEST_ASSERT_TRUE(p.tx->takeFrame(f));
+            if (f[0] == 15) ++envelopes;
+            p.rx->receive(f); p.rx->poll(p.time);
+        }
+        TEST_ASSERT_EQUAL(0,envelopes);
+        TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+        TEST_ASSERT_NOT_EQUAL(old[0] >> 4,f[0] >> 4);
+        p.tx->receive(f); p.tx->poll(p.time);
+        sentBy(*p.tx,20,&envelopes); TEST_ASSERT_EQUAL(10,envelopes);
+    }
+}
+// A HELLO that is whole, but not right, is needed once more, all of it.
+void test_wrong_message_is_asked_for_as_a_whole() {
+    Hello p;
+    p.frames[4][3] ^= 1;
+    p.hears(0x1FF);
+    uint8_t f[6];
+    p.rx->idleFrame(f); TEST_ASSERT_EQUAL(0x1FF,(f[4] & 15) << 8 | f[5]);
+    p.hears(0x200);
+    TEST_ASSERT_FALSE(p.rx->takeFrame(f));
+    p.rx->idleFrame(f); TEST_ASSERT_EQUAL(0,f[4] << 8 | f[5]);
+    p.frames[4][3] ^= 1;
+    p.hears(0x01F);
+    p.rx->idleFrame(f); TEST_ASSERT_EQUAL(0x01F,(f[4] & 15) << 8 | f[5]);
+    p.hears(0x3E0);
+    TEST_ASSERT_TRUE(p.rx->takeFrame(f) || (p.hears(Hello::kAll),p.rx->takeFrame(f)));
+}
+// Nothing vouches for an envelope. A wrong one costs a round at most, and even if they never stop,
+// each fragment goes out again and again.
+void test_wrong_envelopes_hold_nothing_back() {
+    Hello p;
+    const uint8_t id = p.frames[0][0] >> 4;
+    const auto wrong = [&](uint8_t who, unsigned got) {
+        const uint8_t f[6] = {15,0,0,0,(uint8_t)(who << 4 | got >> 8),(uint8_t)got};
+        p.tx->receive(f);
+    };
+    // Another message, everything, and fragments that a HELLO doesn't have
+    const unsigned masks[] = {0x3F7,0x3FF,0x7F7,0xBF7};
+    for (unsigned i=0; i<4; ++i) {
+        wrong(i ? id : id ^ 1,masks[i]);
+        TEST_ASSERT_EQUAL(5,__builtin_popcount(sentBy(*p.tx,5)));
+    }
+    for (unsigned missing=1; missing<Hello::kAll; missing <<= 1) {
+        unsigned sent = 0;
+        for (unsigned i=0; i<100; ++i) { wrong(id,Hello::kAll & ~missing); sent |= sentBy(*p.tx,1); }
+        TEST_ASSERT_EQUAL(Hello::kAll,sent);
+    }
+    // The RX connects all the same.
+    for (unsigned i=0; !p.tx->ready(); ++i) {
+        TEST_ASSERT_LESS_THAN(400,i);
+        wrong(id,0x1FF);
+        p.step();
+    }
+}
+// The TX has restarted. The RX still has keys, but its telemetry says nothing to the TX. It says
+// what has come in of the HELLO in every other slot instead, once it gets no RC any more.
+void test_rx_with_old_keys_tells_what_is_missing() {
+    Pair p; p.connect();
+    for (unsigned i=0; i<20; ++i) p.step();
+    uint8_t f[6];
+    unsigned hellos;
+    const auto hello = [&](unsigned frames) {
+        p.bootTx();
+        for (hellos = 0; hellos < frames; p.time += 10) {
+            p.tx->poll(p.time);
+            if (p.tx->takeFrame(f)) { ++hellos; p.rx->receive(f); }
+            p.rx->poll(p.time);
+        }
+    };
+    // It has begun to answer another one, but RC went on.
+    hello(Hello::kLength);
+    unsigned answers = 0;
+    for (unsigned i=0; i<32; ++i) answers += p.rx->takeFrame(f);
+    TEST_ASSERT_EQUAL(2,answers);
+    p.rx->authenticated(); p.rx->poll(p.time);
+    hello(7);
+    p.rx->poll(p.time);
+    TEST_ASSERT_FALSE(p.rx->takeFrame(f)); // RC may only have a gap
+    p.rx->poll(p.time += 1000);
+    unsigned envelopes = 0;
+    for (unsigned i=0; i<20; ++i) if (p.rx->takeFrame(f)) { TEST_ASSERT_EQUAL(15,f[0]); ++envelopes; }
+    TEST_ASSERT_EQUAL(10,envelopes);
+    TEST_ASSERT_EQUAL(7,__builtin_popcount((f[4] & 7) << 8 | f[5]));
+    // The TX goes on to a CONFIRM, so another receiver has answered it.
+    const uint8_t confirm[6] = {(uint8_t)((f[4] & 0xF0) ^ 0x11),1,2,3,4,5};
+    p.rx->receive(confirm); p.rx->poll(p.time);
+    for (unsigned i=0; i<20; ++i) TEST_ASSERT_FALSE(p.rx->takeFrame(f));
+    TEST_ASSERT_TRUE(p.tx->takeFrame(f)); p.rx->receive(f); p.rx->poll(p.time);
+    TEST_ASSERT_TRUE(p.rx->takeFrame(f) || p.rx->takeFrame(f));
+    TEST_ASSERT_EQUAL(15,f[0]);
+    // RC on the same keys: the TX has them after all, and this HELLO is history.
+    p.rx->authenticated(); p.rx->poll(p.time);
+    for (unsigned i=0; i<20; ++i) TEST_ASSERT_FALSE(p.rx->takeFrame(f));
+    p.rx->poll(p.time += 2000);
+    for (unsigned i=0; i<20; ++i) TEST_ASSERT_FALSE(p.rx->takeFrame(f));
+}
+// While the TX probes, RC keeps half of the slots, and the HELLO goes on beside what the TX says about
+// the REPLY. That ends when the RX has nothing to send any more: it has restarted.
+void test_probe_tells_what_is_missing() {
+    Pair p; p.connect();
+    const uint8_t idle[6] = {15};
+    p.bootRx();
+    for (unsigned i=0; i<150 && p.tx->ready(); ++i) { p.tx->receive(idle); p.step(false,true,false); }
+    TEST_ASSERT_FALSE(p.tx->ready());
+    uint8_t f[6];
+    for (; !p.rx->takeFrame(f); p.time += 10) {
+        TEST_ASSERT_LESS_THAN(5000,p.time);
+        if (p.tx->takeFrame(f)) p.rx->receive(f);
+        p.tx->poll(p.time); p.rx->poll(p.time);
+    }
+    for (unsigned answered=1; answered<2; --answered) {
+        p.tx->receive(answered ? f : idle); p.tx->poll(p.time);
+        unsigned rc = 0, envelopes = 0, sent = 0;
+        for (unsigned i=0; i<80; ++i) {
+            uint8_t g[6];
+            if (!p.tx->takeFrame(g)) ++rc;
+            else if (g[0] == 15) ++envelopes;
+            else sent |= 1 << (g[0] & 15);
+        }
+        TEST_ASSERT_EQUAL(40,rc);
+        TEST_ASSERT_EQUAL(answered ? 20 : 0,envelopes);
+        TEST_ASSERT_EQUAL(Hello::kAll,sent);
+    }
+}
+
 #if defined(MURMUR_SESSION_STANDALONE)
 extern "C" void setUp() {}
 extern "C" void tearDown() {}
@@ -857,5 +1084,12 @@ int main() {
     RUN_TEST(test_stray_message_is_forgotten_once_the_exchange_completes);
     RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
     RUN_TEST(test_message_shows_that_the_peer_is_there);
+    RUN_TEST(test_missing_fragments_come_first);
+    RUN_TEST(test_next_message_starts_with_all_its_fragments);
+    RUN_TEST(test_reply_to_an_earlier_hello_is_no_news);
+    RUN_TEST(test_wrong_message_is_asked_for_as_a_whole);
+    RUN_TEST(test_wrong_envelopes_hold_nothing_back);
+    RUN_TEST(test_rx_with_old_keys_tells_what_is_missing);
+    RUN_TEST(test_probe_tells_what_is_missing);
     return UNITY_END();
 }

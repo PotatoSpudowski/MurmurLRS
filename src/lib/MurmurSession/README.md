@@ -215,10 +215,21 @@ state with every output (see Boot entropy).
 
 - OTA type `0b11` carries session fragments with the stock outer CRC. The CRC
   detects corruption; only the complete HMAC-authenticated message can install
-  keys. An index of 15 denotes idle padding. These packets never enter RC/data
-  dispatch. Standard and full-resolution packet sizes are unchanged.
+  keys. An index of 15 denotes an idle envelope, for a slot with nothing to send.
+  These packets never enter RC/data dispatch. Standard and full-resolution packet
+  sizes are unchanged.
 - Each retransmission rotates its starting fragment to avoid repeatedly losing
   the same fragment under periodic loss.
+- Each end says which fragments of the other end's message have come in, and the
+  other end then leaves those out. That stands in the last two bytes of an idle
+  envelope: the transfer ID in the upper four bits, then one bit per fragment. An
+  RX without keys sends it in every telemetry slot until it answers. An RX that
+  has keys but gets no RC on them any more takes every other telemetry slot for
+  it: the TX may have restarted, and then telemetry says nothing to it. A TX that
+  gets a REPLY takes every other frame of its HELLO.
+  Nothing vouches for an envelope. So it counts for one round of fragments only,
+  and even then one frame in seven takes all of them in turn. A wrong envelope
+  costs a round, but it can't hold a fragment back.
 - An eight-frame mailbox bounds ISR input. The ISR copies one outgoing fragment;
   the main loop consumes at most one incoming fragment per iteration. Handshake
   HMAC/HKDF runs outside the shared critical section. Key publication, counters,

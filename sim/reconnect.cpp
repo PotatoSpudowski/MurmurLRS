@@ -75,6 +75,10 @@ static bool randomBytes(void *c, uint8_t out[16])
 template <class L> static auto setWork(L &l, int work, int) -> decltype(l.setWorkPerPoll(work), void()) { l.setWorkPerPoll(work); }
 template <class L> static void setWork(L &, int, long) {}
 
+// Neither do they say in an idle envelope which fragments have come in.
+template <class L> static auto idleFrame(L &l, uint8_t *f, int) -> decltype(l.idleFrame(f)) { l.idleFrame(f); }
+template <class L> static void idleFrame(L &, uint8_t *f, long) { f[0] = 15; }
+
 enum { LossUp, LossDn, RebootRx, RebootTx, Junk };
 static const char *names[] = {"loss up", "loss down", "reboot rx", "reboot tx", "noise"};
 
@@ -193,7 +197,7 @@ static Result run(uint64_t seed, double limit, bool noise)
         f.fill(0);
         const bool session = link[w]->takeFrame(f.data());
         const bool data = !session && S[w].keyed;
-        if (!session && !data) f[0] = 15; // idle envelope
+        if (!session && !data) idleFrame(*link[w], f.data(), 0);
         if (session) {
             if ((f[0] & 15) == 0) { lastType[w] = f[2]; lastId[w] = f[0] >> 4; }
             if (lastId[w] == (f[0] >> 4)) seenType = lastType[w];

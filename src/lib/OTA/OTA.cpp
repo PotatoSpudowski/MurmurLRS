@@ -268,7 +268,11 @@ bool ICACHE_RAM_ATTR MurmurPrepareSessionPacket(OTA_Packet_s *packet)
     memset(packet, 0, sizeof(*packet));
     packet->std.type = PACKET_TYPE_SESSION;
     // Invalid fragment index is an idle envelope, never an RC/data packet.
-    if (!have) { memset(frame, 0, 6); frame[0] = 15; }
+    if (!have) {
+        memset(frame, 0, 6);
+        frame[0] = 15;
+        if (murmur_link) murmur_link->idleFrame(frame);
+    }
     memcpy(reinterpret_cast<uint8_t *>(packet) + 1, frame, 6);
     return true;
 }

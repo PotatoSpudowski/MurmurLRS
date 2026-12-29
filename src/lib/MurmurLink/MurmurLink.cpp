@@ -29,6 +29,10 @@ void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
         cursor_ = (pass % fragments) * fragments;
         idle_ = 0; // count idle envelopes per message
         idleRun_ = 0;
+        if (got_) oldReply_ = got_ >> 12;
+        got_ = peerGot_ = 0;
+        skip_ = 0;
+        unsent_ = fragments;
         stray_ = false;
         strayMessages_ = 0;
     }
@@ -42,6 +46,13 @@ void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
     if ((frame[0] & 15) == 15) {
         if (idle_ < 255) ++idle_;
         if (idleRun_ < 255) ++idleRun_;
+        if (tx_) got_ = 0; // an RX that answers has no slot to spare
+        // Which fragments of our message the peer has. It can't have all of them, or more.
+        const uint16_t got = frame[4] << 8 | frame[5];
+        if (got >> 12 == id_ && (got & 0xFFF) < (1u << fragments_) - 1) {
+            peerGot_ = got;
+            skip_ = fragments_;
+        }
     }
     if ((frame[0] & 15) >= 11) return; // indices 11-14 are unused
     idleRun_ = 0;
@@ -53,18 +64,47 @@ void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
 bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6])
 {
     MurmurLock lock;
+    // The TX has restarted, or has other keys, so our telemetry says nothing to it. Use every other slot
+    // to say what has come in of its HELLO. Only a HELLO has fragments from 4 on.
+    if (!tx_ && !output_ && ready_ && !healthy_ && (got_ & 0x7F0) && (told_ = !told_)) {
+        idleFrame(frame);
+        return true;
+    }
     // While carrying valid traffic, a replayed HELLO must not monopolize TLM.
     if (!output_ || (healthy_ && outgoing_[1] == 2 && (++sparse_ & 15))) return false;
     // While probing, HELLO takes every other uplink slot so RC keeps flowing on the
     // current keys. The TLM 1:2 boost also halves uplink, so RC gets about a quarter.
     if (probing_ && outgoing_[1] == 1 && (++sparse_ & 1)) return false;
-    // Rotate the first fragment on each pass. A periodic RF loss or slow main
-    // loop must not discard the same fragment forever on every retransmission.
-    const uint8_t index = (cursor_ % fragments_ + cursor_ / fragments_) % fragments_;
+    // The RX answers, so it has the whole HELLO. Tell it in every other frame what has come in of its REPLY.
+    if (tx_ && outgoing_[1] == 1 && got_ && (told_ = !told_)) {
+        idleFrame(frame);
+        return true;
+    }
+    if (turn_ % 8 < 7) ++turn_;
+    uint8_t index, tries = fragments_;
+    bool there; // so the peer says
+    do {
+        // Rotate the first fragment on each pass. A periodic RF loss or slow main
+        // loop must not discard the same fragment forever on every retransmission.
+        index = (cursor_ % fragments_ + cursor_ / fragments_) % fragments_;
+        cursor_ = (cursor_ + 1) % (fragments_ * fragments_);
+        there = skip_ && peerGot_ >> index & 1;
+    } while (there && turn_ % 8 < 7 && --tries);
+    if (there) index = turn_++ / 8 % fragments_;
+    if (skip_) --skip_;
+    if (unsent_) --unsent_;
     frame[0] = (id_ << 4) | index;
     memcpy(frame + 1, outgoing_ + index * 5, 5);
-    cursor_ = (cursor_ + 1) % (fragments_ * fragments_);
     return true;
+}
+
+void ICACHE_RAM_ATTR MurmurLink::idleFrame(uint8_t frame[6]) const
+{
+    const uint16_t got = got_;
+    memset(frame, 0, 6);
+    frame[0] = 15; // no fragment has this index
+    frame[4] = got >> 8;
+    frame[5] = got & 0xFF;
 }
 
 void ICACHE_RAM_ATTR MurmurLink::authenticated()
@@ -77,6 +117,7 @@ void ICACHE_RAM_ATTR MurmurLink::authenticated()
     // Valid uplink proves TX received READY. Stop repeating READY only then.
     // It also means the TX still uses our keys, so a REPLY to a probe is not needed.
     if (!tx_ && output_ && (outgoing_[1] == 4 || outgoing_[1] == 2)) output_ = false;
+    if (!tx_) got_ = 0; // nor is the rest of a HELLO
 }
 
 bool ICACHE_RAM_ATTR MurmurLink::ready() const
@@ -204,7 +245,17 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now)
                 lateReply_ = 0;
         }
     }
-    if (!assembler_.receive(frame, 6, message)) return assembler_.fits() ? Fragment : Nothing;
+    const bool whole = assembler_.receive(frame, 6, message);
+    {
+        MurmurLock lock;
+        got_ = assembler_.got();
+        // A REPLY that comes in before all of our HELLO has gone out answers an earlier one.
+        if (tx_ && got_) {
+            if (unsent_) oldReply_ = got_ >> 12;
+            if (got_ >> 12 == oldReply_) got_ = 0;
+        }
+    }
+    if (!whole) return assembler_.fits() ? Fragment : Nothing;
     lateReply_ = 0;
     // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
     // A REPLY without authenticated downlink for a second: the RX may have rebooted

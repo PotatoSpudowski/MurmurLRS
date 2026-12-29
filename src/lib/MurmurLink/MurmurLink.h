@@ -17,6 +17,9 @@ public:
     Heard poll(uint32_t now);
     void ICACHE_RAM_ATTR receive(const uint8_t frame[6]);
     bool ICACHE_RAM_ATTR takeFrame(uint8_t frame[6]);
+    // The envelope for a slot with nothing to send. From an RX it asks for keys. It also says which fragments
+    // of the peer's message have come in, so that the peer sends the missing ones first.
+    void ICACHE_RAM_ATTR idleFrame(uint8_t frame[6]) const;
     void ICACHE_RAM_ATTR authenticated();
     bool ICACHE_RAM_ATTR ready() const;
     bool ICACHE_RAM_ATTR hasAuthenticatedData() const;
@@ -63,6 +66,16 @@ private:
     // and the exchange the probe replaces is no longer sent.
     bool pairWait_ = false;
     uint8_t lateReply_ = 0; // next expected fragment (ID and index), zero when idle
+    // Fragments that have come in, as in MurmurSessionFrames::got(): of the peer's message, and of ours.
+    // Nothing vouches for what the peer says. So it counts for one round, and even then one frame in seven
+    // takes all the fragments in turn: none of them is held back for good.
+    uint16_t got_ = 0, peerGot_ = 0;
+    uint8_t skip_ = 0; // for so many more frames, leave out what the peer has
+    uint8_t turn_ = 0; // frames since the last one in turn, plus eight times the next fragment in turn
+    bool told_ = false; // the last slot said what has come in
+    // A REPLY to an earlier HELLO is of no use, so the TX doesn't spend slots of the new HELLO on it.
+    uint8_t oldReply_ = 0xFF; // its ID
+    uint8_t unsent_ = 0; // fragments of our message that haven't gone out yet
     // X25519 work per loop: about 0.2 ms, one ladder step at a time (one step takes
     // about that long on ESP8285 at 160 MHz, a fraction of it on ESP32).
     static constexpr uint16_t kSliceOps = 10;

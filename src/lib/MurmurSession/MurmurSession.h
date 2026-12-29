@@ -121,7 +121,10 @@ public:
     void used();
     // The last frame was a fragment, and another one of its message is here too. Noise that passed
     // the CRC seldom does that.
-    bool fits() const { return fits_; }
+    bool fits() const { return at_ < 2 && (slots_[at_].have & (slots_[at_].have - 1)); }
+    // The ID of that fragment's message in the upper four bits, and one bit for each of its fragments that
+    // has come in since receive() delivered it last. Zero if there are none.
+    uint16_t got() const { return at_ < 2 && slots_[at_].fresh ? slots_[at_].id << 12 | slots_[at_].fresh : 0; }
 private:
     // Per fragment: the copy in use, one other copy, and a balance between them.
     struct Slot {
@@ -135,8 +138,9 @@ private:
     uint8_t outgoing_[WireSize];
     Slot slots_[2]; // two messages assembled at once
     uint8_t last_ = 2; // the slot receive() delivered last (2: none)
+    uint8_t at_ = 2; // the slot that the last frame went into (2: none)
     uint8_t sendId_, cursor_, count_, pass_;
-    bool haveOutgoing_, sending_, fits_ = false;
+    bool haveOutgoing_, sending_;
 };
 
 // RFC 5869 extract/expand, fixed to SHA-256 and one output block (32 bytes).
