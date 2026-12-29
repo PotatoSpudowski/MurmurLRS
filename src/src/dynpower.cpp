@@ -74,6 +74,21 @@ void DynamicPower_Update(uint32_t now)
   bool newTlmAvail = snrScaled > DYNPOWER_UPDATE_MISSED;
   bool lastTlmMissed = snrScaled == DYNPOWER_UPDATE_MISSED;
 
+#if defined(MURMUR_ENCRYPT)
+  // Telemetry comes from one receiver, but a second one with the same phrase may be the one that flies,
+  // far away. Once there are two, don't go by what one of them hears.
+  if (MurmurSeveralReceivers())
+  {
+    DynamicPower_SetToConfigPower();
+    return;
+  }
+  // And the one that we hear first may be the second one. Before the power goes down, the one that flies gets
+  // some time to ask for its keys.
+  const bool mayLower = !MurmurCompany();
+#else
+  constexpr bool mayLower = true;
+#endif
+
   int8_t rssi = (linkStats.active_antenna == 0) ? linkStats.uplink_RSSI_1 : linkStats.uplink_RSSI_2;
   if(ExpressLRS_currAirRate_RFperfParams->index != dynpower_curr_rf_idx)
   {
@@ -180,7 +195,7 @@ void DynamicPower_Update(uint32_t now)
         DBGLN("+power (rssi)");
         POWERMGNT::incPower();
       }
-      else if (avg_rssi > rssi_dec_threshold && lq_avg >= DYNPOWER_LQ_THRESH_DN)
+      else if (avg_rssi > rssi_dec_threshold && lq_avg >= DYNPOWER_LQ_THRESH_DN && mayLower)
       {
         DBGVLN("-power (rssi)"); // Verbose because this spams when idle
         POWERMGNT::decPower();
@@ -226,7 +241,7 @@ void DynamicPower_Update(uint32_t now)
     // =============  SNR-based power increment ==============
     // Decrease the power if SNR above threshold and LQ is good
     // Increase the power for each (X) SNR below the threshold
-    if (snrScaled >= snr_stat_threshold_dn && lq_avg >= DYNPOWER_LQ_THRESH_DN)
+    if (snrScaled >= snr_stat_threshold_dn && lq_avg >= DYNPOWER_LQ_THRESH_DN && mayLower)
     {
       if(POWERMGNT::currPower() > MinPower) // prevent spamming when idle
       {

@@ -258,6 +258,10 @@ exchange, so that the seven fragments of a REPLY fit into one, and single slots 
 It is one in four if the RX has met another one. Else it is one in eight, and one in four only after
 sixteen times as long, because an RX that is alone and hard to hear loses time by it.
 
+**Dynamic power.** With more than one RX the TX uses the configured power, because the one that flies
+may be another one than the one whose telemetry it reads. In the first minute after an exchange the
+power doesn't go down.
+
 Limits:
 
 - All aircraft that are switched on react to the sticks and to the arm switch, as in stock ExpressLRS.
