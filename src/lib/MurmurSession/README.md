@@ -223,7 +223,21 @@ state with every output (see Boot entropy).
   the main loop consumes at most one incoming fragment per iteration. Handshake
   HMAC/HKDF runs outside the shared critical section. Key publication, counters,
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
-- TX starts at boot and retries every ten seconds until an attempt completes.
+- TX starts at boot and normally retries after ten seconds. At 25 Hz with
+  1:2 telemetry, REPLY fragments arrive 80 ms apart. While an active stream
+  of consecutive fragments of the same REPLY is arriving (at least two in a
+  row within 90 ms) and the assembler already holds at least five fresh
+  fragments of it, the TX checks whether the remaining missing fragments
+  can arrive by 10,440 ms. A pass can start at any of the eleven indices
+  and wrap through zero. Within a slot, duplicates neither advance the
+  count nor refresh the timer. After a gap over 90 ms, even a duplicate
+  starts a new run. The loop can process a queued final fragment at
+  10,440 ms. An explicit restart takes priority.
+  During each HELLO the TX remembers the transfer ID of the most recent
+  REPLY it rejected. Matching fragments under that ID get no extra time.
+  Since IDs are only four bits wide, a changed or missing stored fragment
+  clears this hint. The TX still assembles and authenticates the message
+  normally. Partial replies never install keys.
   Once the RX answers a HELLO, CONFIRM and READY get at least three seconds
   before that retry, even when the HELLO took most of the ten: after a TX reboot
   at 25Hz, the RX needs seconds to resync before it hears anything. Only the
@@ -233,9 +247,8 @@ state with every output (see Boot entropy).
   and no accepted encrypted downlink for one second, e.g. after an RX reboot),
   the TX starts a new exchange but keeps its current keys and RC until an
   authenticated REPLY arrives, because idle envelopes carry no
-  authentication. Sixteen idle envelopes in a row after the TX sent CONFIRM
-  mean the RX lost the exchange (rebooted before CONFIRM arrived), so the TX
-  starts over at once instead of waiting for the ten-second retry. A live RX
+  authentication. Sixteen consecutive idle envelopes after CONFIRM mean
+  the RX lost the exchange, so the TX starts over immediately. A live RX
   repeats REPLY or READY, and any of its fragments resets that run. Whole
   messages of another exchange after CONFIRM, 32 fragments of them with none of
   this exchange in between, mean that the RX has moved on, and the TX starts
@@ -390,8 +403,9 @@ and other confirmations during that wait, a replayed HELLO and CONFIRM of an
 abandoned exchange, sliced work in the session and the link adapter, and a scan
 of both session objects after activation for any eight bytes in a row of the
 ephemeral or shared secrets. Link adapter tests cover a probe that starts over
-while its key pair is computed, and a REPLY that arrives just before the
-ten-second retry. CI additionally runs AddressSanitizer
+while its key pair is computed, a REPLY that crosses the retry deadline,
+all eleven starting indices, duplicate fragments, a missed slot, rejected
+transfer IDs, interrupted starts, delayed entropy failures and probe cancellation. CI additionally runs AddressSanitizer
 and UndefinedBehaviorSanitizer on the core and recovery adapter. The separate
 `test_murmur_ota` suite drives the production CRC/AEAD and session mailbox hooks.
 

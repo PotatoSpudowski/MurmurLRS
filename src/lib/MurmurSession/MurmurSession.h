@@ -121,6 +121,11 @@ public:
     // Output is unpacked; pass it to MurmurSession::receiveFramed().
     bool receive(const uint8_t *frame, size_t length,
                  uint8_t out[MurmurSession::MessageSize]);
+    // Compare a fragment before receive() updates the stored copy.
+    bool matchesFragment(const uint8_t frame[FrameSize]) const;
+    // Remaining mod-11 slots from frame0's index to finish an active REPLY
+    // that already holds at least five fresh fragments, or 0xFF if none.
+    uint8_t stepsToCompleteReply(uint8_t frame0) const;
     // The session used the message receive() returned last: its slot may be reused.
     void used();
 private:

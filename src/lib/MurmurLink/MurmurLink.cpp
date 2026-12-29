@@ -131,6 +131,20 @@ void MurmurLink::poll(uint32_t now)
     }
     if (cancelProbe) session_.cancel();
     uint8_t out[MurmurSession::MessageSize];
+    // At 25 Hz with 1:2 telemetry an 11-fragment REPLY arrives at 80 ms intervals,
+    // often rotated to a non-zero starting fragment. Defer the 10 s retry by at most
+    // 440 ms while an active consecutive REPLY stream can still finish in that window.
+    // No fragment ever moves lastStart_ or counts as authenticated traffic.
+    const uint32_t age = now - lastStart_;
+    // A repeated stale REPLY cannot earn extra time. IDs are only four bits,
+    // so still assemble and check every message, including a new one with the same ID.
+    const bool recent = now - lateAt_ <= kReplySlotMs + 10;
+    const uint8_t remaining = (lateRun_ >= 2 && (lateLast_ >> 4) != rejectedId_ && recent)
+                              ? assembler_.stepsToCompleteReply(lateLast_) : 0xFF;
+    const bool finishing = remaining <= 10 &&
+                           (lateAt_ - lastStart_) + remaining * kReplySlotMs <= 10000 + kReplyGraceMs;
+    const bool retry = age >= 10000 && (age > 10000 + kReplyGraceMs || !finishing);
+
     // Telemetry loss alone keeps the session, like stock ELRS keeps sending RC.
     // Idle envelopes (a keyless RX, e.g. after a reboot) with no authenticated
     // downlink only start a probe: they carry no authentication, so the current keys
@@ -138,13 +152,15 @@ void MurmurLink::poll(uint32_t now)
     // An RX busy with an exchange we are not part of sends no idle envelopes, so its
     // messages start a probe too.
     const bool probe = ready && (idle || stray) && now - lastGood_ >= 1000 &&
-                       (start_ == Start::Probing || !probing || lost || now - lastStart_ >= 10000) &&
+                       (start_ == Start::Probing || !probing || lost || retry) &&
                        (!noEntropy_ || now - lastStart_ >= 10000);
     // After Busy, work() advances the pair below. Re-entering start() just
     // drops the same exchange again. An explicit restart still takes priority.
     const bool waiting = (start_ == Start::Starting || start_ == Start::Probing) && session_.busy();
-    const bool due = start_ == Start::Boot || start_ == Start::Starting || probe || (!ready && (lost || now - lastStart_ >= 10000));
+    const bool due = start_ == Start::Boot || start_ == Start::Starting || probe || (!ready && (lost || retry));
     if (tx_ && (restart || (due && !waiting))) {
+        lateRun_ = 0;
+        rejectedId_ = 0xFF;
         const uint8_t result = session_.start(out);
         const bool busy = result & MurmurSession::Busy, sent = result & MurmurSession::Send;
         // Busy: the new exchange's key pair is still being computed, a slice per loop
@@ -213,8 +229,31 @@ void MurmurLink::poll(uint32_t now)
         memcpy(frame, incoming_[head_], 6);
         head_ = (head_ + 1) % 8;
         --count_;
+        if (tx_ && output_ && outgoing_[1] == 1) {
+            const uint8_t idx = frame[0] & 15;
+            if (idx == 0 && (frame[1] != outgoing_[0] || frame[2] != 2)) {
+                lateRun_ = 0;
+            } else if (!lateRun_ || frame[0] != lateLast_ || !recent) {
+                const uint8_t expected = (lateLast_ & 0xF0) | (((lateLast_ & 15) + 1) % 11);
+                if (lateRun_ && frame[0] == expected && recent) {
+                    if (lateRun_ < 10) ++lateRun_;
+                } else {
+                    lateRun_ = 1;
+                }
+                lateLast_ = frame[0];
+                lateAt_ = now;
+            }
+        }
     }
-    if (!assembler_.receive(frame, 6, message)) return;
+    // A different fragment under the same four-bit ID may be a new REPLY.
+    // Forget the timing hint before the assembler updates its stored copy.
+    if ((frame[0] >> 4) == rejectedId_ && !assembler_.matchesFragment(frame))
+        rejectedId_ = 0xFF;
+    if (!assembler_.receive(frame, 6, message)) {
+        if (lateRun_ && !assembler_.matchesFragment(frame)) lateRun_ = 0;
+        return;
+    }
+    lateRun_ = 0;
     // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
     // A REPLY without authenticated downlink for a second: the RX may have rebooted
     // into an exchange we are not part of, even one for our own cancelled HELLO. A
@@ -245,6 +284,8 @@ void MurmurLink::poll(uint32_t now)
         // not: a stale message, or one put together from two messages under the same
         // ID, must not drop an exchange that the RX may already have completed.
         MurmurLock lock;
+        if (output_ && outgoing_[1] == 1 && message[1] == 2)
+            rejectedId_ = frame[0] >> 4;
         if (outgoing_[1] == 3) { // 3: CONFIRM
             if (strayRun_ < kLostStrayRun) strayRun_ += MurmurSessionAssembler::fragments(message[1]);
             if (strayMessages_ < kStrayMessages) ++strayMessages_;
@@ -298,6 +339,7 @@ void MurmurLink::apply(uint8_t result, const uint8_t out[MurmurSession::MessageS
             lastGood_ = now;
         }
         start_ = Start::Started;
+        lateRun_ = 0;
         clean(up); clean(down);
     }
     if (result & MurmurSession::Send) publish(out);

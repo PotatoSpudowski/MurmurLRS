@@ -539,6 +539,33 @@ bool MurmurSessionFrames::next(uint8_t out[FrameSize])
     return true;
 }
 
+bool MurmurSessionAssembler::matchesFragment(const uint8_t frame[FrameSize]) const
+{
+    const uint8_t index = frame[0] & 15;
+    if (index >= 11) return false;
+    for (const Slot &slot : slots_)
+        if (slot.id == (frame[0] >> 4) && (slot.have & (1u << index)))
+            return memcmp(slot.data + index * 5, frame + 1, 5) == 0;
+    return false;
+}
+
+uint8_t MurmurSessionAssembler::stepsToCompleteReply(uint8_t frame0) const
+{
+    const uint8_t id = frame0 >> 4, last = frame0 & 15;
+    if (last >= 11) return 0xFF;
+    for (const Slot &slot : slots_) {
+        if (slot.id != id || !(slot.votes || slot.have) || slot.used) continue;
+        if ((slot.have & 1u) && slot.data[1] != 2) return 0xFF;
+        const uint16_t fresh = slot.fresh & 0x7FFu;
+        if (__builtin_popcount(fresh) < 5) return 0xFF;
+        const uint16_t missing = 0x7FFu & ~fresh;
+        for (uint8_t step = 10; step >= 1; --step)
+            if (missing & (1u << ((last + step) % 11))) return step;
+        return 0;
+    }
+    return 0xFF;
+}
+
 bool MurmurSessionAssembler::receive(const uint8_t *frame, size_t length,
                                      uint8_t out[MurmurSession::MessageSize])
 {

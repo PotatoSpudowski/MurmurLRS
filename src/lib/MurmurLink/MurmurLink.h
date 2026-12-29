@@ -57,7 +57,11 @@ private:
     // TX: time CONFIRM and READY get before the 10 s retry once the RX answers a
     // HELLO, however long the HELLO took. Both cross several times in 3 s at 25Hz.
     static constexpr uint32_t kConfirmWindow = 3000;
-    uint32_t lastGood_ = 0, lastStart_ = 0;
+    uint32_t lastGood_ = 0, lastStart_ = 0, lateAt_ = 0;
+    uint8_t rejectedId_ = 0xFF; // last ignored REPLY during this HELLO, or no ID
+    uint8_t lateLast_ = 0xFF, lateRun_ = 0; // TX: consecutive mod-11 REPLY fragments in flight
+    static constexpr uint32_t kReplySlotMs = 80; // 25 Hz with TLM 1:2
+    static constexpr uint32_t kReplyGraceMs = 440;
     // X25519 work per loop: about 0.2 ms, one ladder step at a time (one step takes
     // about that long on ESP8285 at 160 MHz, a fraction of it on ESP32).
     static constexpr uint16_t kSliceOps = 10;

@@ -2,6 +2,7 @@
 #include <unity.h>
 #include <cstring>
 #include <memory>
+#include <initializer_list>
 
 static uint8_t master[16] = {1,2,3,4};
 static uint8_t txUp[16], txDown[16], rxUp[16], rxDown[16];
@@ -684,6 +685,157 @@ void test_late_reply_finishes_before_retry() {
     TEST_ASSERT_EQUAL(1,txInstalls);
 }
 
+// At 25 Hz the receiver locks late. Its first REPLY spans 9.56 to
+// 10.36 seconds, with six fragments delivered before the normal retry.
+static void replyAcrossRetry(Pair &p, unsigned fragments) {
+    for (; p.time <= 10000; ++p.time) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.time >= 8800 && p.time % 80 == 0 && p.tx->takeFrame(f)) p.rx->receive(f);
+        if (p.time >= 9560 && p.time % 80 == 40 && p.rx->takeFrame(f) && fragments) {
+            p.tx->receive(f);
+            --fragments;
+        }
+    }
+    TEST_ASSERT_EQUAL(0,fragments);
+}
+static void reachLateConfirm(Pair &p) {
+    replyAcrossRetry(p,6);
+    for (; p.time < 10400; ++p.time) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.time % 80 == 40 && p.rx->takeFrame(f)) p.tx->receive(f);
+    }
+}
+void test_late_reply_pass2_hole_fill_finishes_same_exchange() {
+    Pair p;
+    // Deliver HELLO so RX builds its REPLY, then send pass 1 missing fragment 3,
+    // followed by pass 2 fragments 1..2 right before 10000 ms (only fragment 3 left).
+    for (unsigned t = 0; t <= 8800; t += 80) {
+        p.tx->poll(t); p.rx->poll(t);
+        uint8_t f[6];
+        if (t >= 8000 && p.tx->takeFrame(f)) p.rx->receive(f);
+    }
+    uint8_t reply[11][6];
+    for (unsigned i = 0; i < 11; ++i) {
+        p.rx->poll(8800);
+        TEST_ASSERT_TRUE(p.rx->takeFrame(reply[i]));
+        TEST_ASSERT_EQUAL(i, reply[i][0] & 15);
+    }
+    // Pass 1: fragments 0..10 except 3, arriving well before 10 s.
+    uint32_t t = 8900;
+    for (unsigned i = 0; i < 11; ++i) {
+        if (i == 3) continue;
+        p.tx->receive(reply[i]);
+        p.tx->poll(t);
+        t += 80;
+    }
+    // Pass 2 right before the 10 s deadline: only two consecutive fragments (1, 2)
+    // arrive before 10000 ms, leaving only fragment 3 (one 80 ms slot away).
+    p.tx->receive(reply[1]); p.tx->poll(9919);
+    p.tx->receive(reply[2]); p.tx->poll(9999);
+    p.tx->poll(10000);
+    TEST_ASSERT_EQUAL(1, txInvalidations);
+    p.tx->receive(reply[3]); p.tx->poll(10079);
+    p.time = 10080;
+    p.connect();
+    TEST_ASSERT_EQUAL(1, txInvalidations);
+    TEST_ASSERT_EQUAL(1, txInstalls);
+    TEST_ASSERT_EQUAL(1, rxInstalls);
+}
+void test_reply_crossing_retry_finishes_same_exchange() {
+    Pair p; reachLateConfirm(p);
+    p.connect();
+    TEST_ASSERT_EQUAL(1,txInvalidations);
+    TEST_ASSERT_EQUAL(1,txInstalls);
+    TEST_ASSERT_EQUAL(1,rxInstalls);
+}
+static void checkLateReply(unsigned first, unsigned rotation) {
+    Pair p;
+    if (rotation) {
+        // Send part of an older REPLY to select the next pass start.
+        Random oldRandom(300);
+        MurmurLink old(true, master, randomBytes, &oldRandom, txInstall, []{});
+        old.poll(0); old.poll(0);
+        uint8_t f[6];
+        for (unsigned i=0; i<10; ++i) {
+            TEST_ASSERT_TRUE(old.takeFrame(f));
+            p.rx->receive(f); p.rx->poll(0);
+        }
+        for (unsigned i=0; i<(rotation-1)*11+1; ++i) TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+    }
+    for (; p.time <= 10440; ++p.time) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.time >= first-760 && (p.time-(first-760))%80 == 0 && p.tx->takeFrame(f))
+            p.rx->receive(f);
+        if (p.time >= first && (p.time-first)%80 == 0) {
+            TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+            if (p.time == first) TEST_ASSERT_EQUAL(rotation, f[0] & 15);
+            p.tx->receive(f);
+            p.tx->receive(f);
+        }
+    }
+    p.connect();
+    TEST_ASSERT_EQUAL(1, txInvalidations);
+    TEST_ASSERT_EQUAL(1, txInstalls);
+}
+void test_late_reply_rotation_duplicates_and_slot_boundaries() {
+    for (unsigned rotation=0; rotation<11; ++rotation) checkLateReply(9560, rotation);
+    checkLateReply(9480, 0); // starts before the old cutoff
+    checkLateReply(9630, 0); // five fragments before the retry
+    checkLateReply(9639, 0); // last fragment queued for the 10440 ms poll
+}
+void test_missed_slot_ends_grace() {
+    Pair p; replyAcrossRetry(p, 6);
+    TEST_ASSERT_EQUAL(1, txInvalidations);
+    // Last fragment was processed at 9961. One slot plus 10 ms is the limit.
+    p.tx->poll(10052);
+    TEST_ASSERT_EQUAL(2, txInvalidations);
+}
+void test_rejected_reply_does_not_extend_retry() {
+    enum class Followup { Repeat, OtherId, ChangedFragment };
+    for (auto next : {Followup::Repeat, Followup::OtherId, Followup::ChangedFragment}) {
+        Pair p;
+        p.tx->poll(0); p.tx->poll(0);
+        // A complete REPLY with a bad tag followed by a partial retransmission.
+        uint8_t f[6] = {0, 2, 2};
+        for (unsigned i=0; i<11; ++i) {
+            f[0] = 0x30 | i;
+            p.tx->receive(f); p.tx->poll(100+i);
+        }
+        for (unsigned i=0; i<6; ++i) {
+            f[0] = (next == Followup::OtherId ? 0x40 : 0x30) | i;
+            // IDs are only four bits. A changed fragment can belong to a new REPLY.
+            f[5] = next == Followup::ChangedFragment && i == 3 ? 1 : 0;
+            p.tx->receive(f); p.tx->poll(9560+i*80);
+        }
+        p.tx->poll(10000);
+        TEST_ASSERT_EQUAL(next == Followup::Repeat ? 2 : 1, txInvalidations);
+        TEST_ASSERT_FALSE(txKeyed);
+    }
+}
+void test_partial_reply_cannot_keep_deferring_retry() {
+    Pair p; replyAcrossRetry(p,6);
+    p.tx->poll(10001);
+    TEST_ASSERT_EQUAL(1,txInvalidations);
+    TEST_ASSERT_FALSE(p.tx->ready());
+    p.tx->poll(10441);
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+    TEST_ASSERT_EQUAL(0,txInstalls);
+}
+void test_short_reply_prefix_does_not_delay_retry() {
+    Pair p; replyAcrossRetry(p,5);
+    p.tx->poll(10001);
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+}
+void test_restart_preempts_late_reply() {
+    Pair p; replyAcrossRetry(p,6);
+    p.tx->requestRestart();
+    p.tx->poll(10001);
+    TEST_ASSERT_EQUAL(2,txInvalidations);
+}
+
 // After our CONFIRM, one message the TX cannot use: a stale one, or one put together
 // from two messages under the same ID. Here a READY without a valid tag, under another
 // ID than the RX is using.
@@ -836,10 +988,18 @@ int main() {
     RUN_TEST(test_sliced_failure_backs_off_during_probe_and_restart);
     RUN_TEST(test_restart_during_probe_random_draw);
     RUN_TEST(test_cancelled_probe_allows_precomputation);
+    RUN_TEST(test_late_reply_rotation_duplicates_and_slot_boundaries);
     RUN_TEST(test_downlink_during_probe_random_draw);
+    RUN_TEST(test_missed_slot_ends_grace);
+    RUN_TEST(test_rejected_reply_does_not_extend_retry);
     RUN_TEST(test_restarted_probe_stops_sending_dropped_exchange);
     RUN_TEST(test_good_downlink_during_pair_wait_ends_probe);
     RUN_TEST(test_late_reply_finishes_before_retry);
+    RUN_TEST(test_late_reply_pass2_hole_fill_finishes_same_exchange);
+    RUN_TEST(test_reply_crossing_retry_finishes_same_exchange);
+    RUN_TEST(test_partial_reply_cannot_keep_deferring_retry);
+    RUN_TEST(test_short_reply_prefix_does_not_delay_retry);
+    RUN_TEST(test_restart_preempts_late_reply);
     RUN_TEST(test_stray_message_after_confirm_does_not_restart_probe);
     RUN_TEST(test_stray_message_is_forgotten_once_the_exchange_completes);
     RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
