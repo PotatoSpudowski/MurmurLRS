@@ -612,6 +612,13 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
   rfModeLastChangedMS = millis();
 }
 
+// After a packet TXdoneISR() moves on to the next channel. This is for slots in which nothing is sent.
+static void ICACHE_RAM_ATTR hopWithoutPacket()
+{
+  if ((OtaNonce + 1) % ExpressLRS_currAirRate_Modparams->FHSShopInterval == 0)
+    FHSSsetCurrIndex(FHSSptr + 1);
+}
+
 void ICACHE_RAM_ATTR SendRCdataToRF()
 {
   // Do not send a stale channels packet to the RX if one has not been received from the handset
@@ -629,6 +636,9 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
     }
     else
     {
+      // The RX goes on hopping. With the right count on other channels it would not notice that it has lost us
+      if (!InBindingMode)
+        hopWithoutPacket();
       return;
     }
   }
@@ -777,11 +787,22 @@ void ICACHE_RAM_ATTR nonceAdvance()
   extern void MurmurTrackNonce();
   MurmurTrackNonce();
 #endif
-  if ((OtaNonce + 1) % ExpressLRS_currAirRate_Modparams->FHSShopInterval == 0)
-  {
-    ++FHSSptr;
-  }
+  hopWithoutPacket();
 }
+
+#if defined(MURMUR_ENCRYPT)
+// The RX goes on counting and hopping while the handset is silent, so the TX does the same. If its count stood still, it
+// would fit again after 256 slots, but on other channels. The few packets on channels that are the same by chance would
+// then keep the RX from noticing, and control would never come back.
+static void ICACHE_RAM_ATTR countSilently()
+{
+  if (InBindingMode || !MurmurSessionReady())
+    return;
+  // The slot skipped for telemetry has passed, and skipping another one could skip a hop
+  TelemetryRcvPhase = ttrpTransmitting;
+  nonceAdvance();
+}
+#endif
 
 /*
  * Called as the TOCK timer ISR when there is a CRSF connection from the handset
@@ -795,6 +816,14 @@ void ICACHE_RAM_ATTR timerCallback()
     return;
   }
 
+#if defined(MURMUR_ENCRYPT)
+  if (connectionState == noCrossfire)
+  {
+    countSilently();
+    return;
+  }
+#endif
+
   // Sync OpenTX to this point
   if (!(OtaNonce % ExpressLRS_currAirRate_Modparams->numOfSends))
   {
@@ -803,7 +832,12 @@ void ICACHE_RAM_ATTR timerCallback()
 
   // Do not transmit or advance FHSS/Nonce until in disconnected/connected state
   if (connectionState == awaitingModelId)
+  {
+#if defined(MURMUR_ENCRYPT)
+    countSilently();
+#endif
     return;
+  }
 
   // Tx Antenna Diversity
   if ((OtaNonce % ExpressLRS_currAirRate_Modparams->numOfSends == 0 || // Swicth with new packet data
@@ -850,7 +884,9 @@ void ICACHE_RAM_ATTR timerCallback()
 
 static void UARTdisconnected()
 {
+#if !defined(MURMUR_ENCRYPT)
   hwTimer::stop();
+#endif
   setConnectionState(noCrossfire);
   // Since not going from connected -> disconnected, set LQ=0 to make sure the handset knows we stopped TXing when it comes back
   linkStats.uplink_Link_quality = 0;
