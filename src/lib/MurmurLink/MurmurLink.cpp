@@ -9,12 +9,15 @@ portMUX_TYPE murmurMux = portMUX_INITIALIZER_UNLOCKED;
 
 MurmurLink::MurmurLink(bool tx, const uint8_t key[16], MurmurSession::Random random,
                      void *context, Install install, Invalidate invalidate, uint32_t receiver)
-    : session_(tx, key, random, context, receiver), install_(install), invalidate_(invalidate), tx_(tx),
+    : session_(tx, key, random, context, receiver), install_(install), invalidate_(invalidate),
+#if defined(TARGET_NATIVE)
+      tx_(tx),
+#endif
       dice_(receiver | 1) {}
 
 // Start a whole pass, at the next pass's first fragment: quick changes between messages still cover every
 // fragment instead of always restarting at 0.
-void ICACHE_RAM_ATTR MurmurLink::startPass(uint8_t fragments)
+inline void MurmurLink::startPass(uint8_t fragments)
 {
     const uint8_t pass = (cursor_ + fragments_ - 1) / fragments_;
     fragments_ = fragments;
@@ -41,9 +44,8 @@ void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
     output_ = true;
 }
 
-void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
+void MURMUR_HANDSHAKE_ATTR MurmurLink::receive(const uint8_t frame[6])
 {
-    MurmurLock lock;
     const uint8_t index = frame[0] & 15;
     if (index == 15) {
         const uint32_t id = frame[1] | frame[2] << 8 | static_cast<uint32_t>(frame[3] & ~(kFromTx | kSilent)) << 16;
@@ -89,14 +91,13 @@ void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
 
 bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6], uint8_t part)
 {
-    MurmurLock lock;
     const bool taken = nextFrame(frame, taken_ & part);
     taken_ = taken ? taken_ | part : taken_ & ~part;
     return taken;
 }
 
 // again: the RC data that only this slot carries had to give way last time, too
-bool ICACHE_RAM_ATTR MurmurLink::nextFrame(uint8_t frame[6], bool again)
+inline bool MurmurLink::nextFrame(uint8_t frame[6], bool again)
 {
     if (tell_ && !again) {
         --tell_;
@@ -132,7 +133,6 @@ bool ICACHE_RAM_ATTR MurmurLink::nextFrame(uint8_t frame[6], bool again)
 
 void ICACHE_RAM_ATTR MurmurLink::authenticated()
 {
-    MurmurLock lock;
     goodData_ = true;
     haveData_ = true;
     if (tx_) return;
@@ -144,75 +144,18 @@ void ICACHE_RAM_ATTR MurmurLink::authenticated()
     if (outgoing_[1] == 4 && ++run_ >= kReadyRun) output_ = false;
 }
 
-bool ICACHE_RAM_ATTR MurmurLink::ready() const
+bool MurmurLink::ready() const
 {
-    MurmurLock lock;
     return ready_ && !(tx_ && output_);
 }
 
-bool ICACHE_RAM_ATTR MurmurLink::busy() const
-{
-    MurmurLock lock;
-    return output_ || (tx_ ? !ready_ : asks());
-}
-
-bool ICACHE_RAM_ATTR MurmurLink::needsKey() const
-{
-    MurmurLock lock;
-    return !ready_ || wrongKeys_ || output_;
-}
-
-bool ICACHE_RAM_ATTR MurmurLink::hasAuthenticatedData() const
-{
-    MurmurLock lock;
-    return ready_ && haveData_;
-}
-
-bool ICACHE_RAM_ATTR MurmurLink::sendsData() const
-{
-    MurmurLock lock;
-    return tx_ ? shared_ : !asks();
-}
-
-void ICACHE_RAM_ATTR MurmurLink::requestRestart()
-{
-    MurmurLock lock;
-    restart_ = true;
-    ready_ = false;
-}
-
-bool ICACHE_RAM_ATTR MurmurLink::company() const
-{
-    MurmurLock lock;
-    return tx_ && shared_ && (others_ || recent_);
-}
-
-bool ICACHE_RAM_ATTR MurmurLink::several() const
-{
-    MurmurLock lock;
-    return tx_ && others_;
-}
-
-bool ICACHE_RAM_ATTR MurmurLink::fresh() const
-{
-    MurmurLock lock;
-    return tx_ && sharing_;
-}
-
-void ICACHE_RAM_ATTR MurmurLink::idleFrame(uint8_t frame[6]) const
+void MURMUR_HANDSHAKE_ATTR MurmurLink::idleFrame(uint8_t frame[6]) const
 {
     memset(frame, 0, 6);
     frame[0] = 15;
     frame[1] = session_.receiver() & 0xFF;
     frame[2] = session_.receiver() >> 8;
     frame[3] = tx_ ? kFromTx : 0;
-}
-
-void ICACHE_RAM_ATTR MurmurLink::sync()
-{
-    MurmurLock lock;
-    if (!tx_) heard_ = true;
-    free_ = true;
 }
 
 bool ICACHE_RAM_ATTR MurmurLink::useSlot(uint8_t slot, bool many)
