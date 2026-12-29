@@ -774,6 +774,46 @@ void test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry() {
     p.connect();
 }
 
+// A whole message shows the RX that the TX is there and in step with it, so the RX may keep a
+// connection that has no other proof yet. Fragments of one message that fit together say nearly as
+// much. One alone, idle envelopes and noise show nothing.
+void test_message_shows_that_the_peer_is_there() {
+    Pair p;
+    const unsigned length = MurmurSessionFrames::fragments(1); // HELLO
+    uint8_t hello[16][6];
+    for (unsigned i=0, polls=0; i<length; ++polls) {
+        TEST_ASSERT_LESS_THAN(2500,polls);
+        p.tx->poll(p.time);
+        if (p.tx->takeFrame(hello[i])) ++i;
+    }
+    const auto heard = [&p](const uint8_t *frame) { p.rx->receive(frame); return p.rx->poll(p.time); };
+    const uint8_t idle[6] = {15};
+    TEST_ASSERT_EQUAL(MurmurLink::Nothing,heard(idle));
+    for (unsigned pass=0; pass<3; ++pass) {
+        for (unsigned i=0; i<length; ++i) {
+            uint8_t frame[6]; memcpy(frame,hello[i],6);
+            if (pass == 0 && i == length-1) frame[1] ^= 1; // damaged
+            const bool first = pass == 0 && i == 0;
+            if (first) TEST_ASSERT_EQUAL(MurmurLink::Nothing,heard(frame)); // twice is still only one
+            uint8_t noise[6]; memcpy(noise,hello[1],6); noise[0] ^= 0x50 * (i + 1); // of other messages
+            if (pass == 0 && (i == 0 || i == 2)) TEST_ASSERT_EQUAL(MurmurLink::Nothing,heard(noise));
+            // The same HELLO once more also shows it
+            TEST_ASSERT_EQUAL(first ? MurmurLink::Nothing : pass > 0 && i == length-1 ? MurmurLink::Message : MurmurLink::Fragment, heard(frame));
+        }
+        TEST_ASSERT_EQUAL(MurmurLink::Nothing,p.rx->poll(p.time)); // nothing new
+        TEST_ASSERT_EQUAL(MurmurLink::Nothing,heard(idle));
+    }
+    MurmurLink::Heard last = MurmurLink::Nothing;
+    for (unsigned i=0; !p.rx->ready(); ++i, p.time += 10) { // REPLY and CONFIRM
+        TEST_ASSERT_LESS_THAN(2500,i);
+        uint8_t frame[6];
+        p.tx->poll(p.time);
+        if (p.tx->takeFrame(frame)) last = heard(frame);
+        if (p.rx->takeFrame(frame)) p.tx->receive(frame);
+    }
+    TEST_ASSERT_EQUAL(MurmurLink::Message,last); // CONFIRM
+}
+
 #if defined(MURMUR_SESSION_STANDALONE)
 extern "C" void setUp() {}
 extern "C" void tearDown() {}
@@ -816,5 +856,6 @@ int main() {
     RUN_TEST(test_stray_message_after_confirm_does_not_restart_probe);
     RUN_TEST(test_stray_message_is_forgotten_once_the_exchange_completes);
     RUN_TEST(test_rx_in_another_exchange_on_poor_downlink_restarts_by_retry);
+    RUN_TEST(test_message_shows_that_the_peer_is_there);
     return UNITY_END();
 }

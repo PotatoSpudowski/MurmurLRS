@@ -65,12 +65,37 @@ char backpackVersion[32] = "";
 ////////////SYNC PACKET/////////
 /// sync packet spamming on mode change vars ///
 #define syncSpamAmount 3
+#if defined(MURMUR_ENCRYPT)
+// Telemetry from the old rate keeps the TX connected for half a second or more after a rate
+// change. That must not end the spam: an RX that missed the first SYNC also listens on its
+// old rate, so keep sending until telemetry arrives at the new one.
+#define syncSpamAmountAfterRateChange 40
+static volatile bool tlmSinceRateChange = false; // since SetRFLinkRate()
+static volatile bool rxMayBeDeaf = false; // from UARTconnected() until telemetry arrives
+static uint32_t UartConnected_Ms = 0;
+static volatile bool rxAnswered = false; // since SetRFLinkRate() or UARTconnected()
+static volatile uint32_t NoAnswerSince_Ms = 0; // the last answer, or if there is none, one of these two
+static volatile uint8_t triedRate = UINT8_MAX; // the TX is on this rate, but it isn't saved. See CheckWaitingRate()
+#else
 #define syncSpamAmountAfterRateChange 10
+static constexpr bool tlmSinceRateChange = true;
+static constexpr uint8_t triedRate = UINT8_MAX;
+#endif
 volatile uint8_t syncSpamCounter = 0;
 volatile uint8_t syncSpamCounterAfterRateChange = 0;
 uint32_t rfModeLastChangedMS = 0;
 uint32_t SyncPacketLastSent = 0;
 static enum { stbIdle, stbRequested, stbBoosting } syncTelemBoostState = stbIdle;
+
+// Ask for a SYNC soon. If some are due anyway, don't cut them short.
+static void ICACHE_RAM_ATTR RequestSync()
+{
+#if defined(MURMUR_ENCRYPT)
+  if (syncSpamCounter)
+    return;
+#endif
+  syncSpamCounter = 1;
+}
 ////////////////////////////////////////////////
 
 static uint32_t LastTLMpacketRecv_Ms = 0;
@@ -134,9 +159,15 @@ device_affinity_t ui_devices[] = {
 
 static bool diversityAntennaState = LOW;
 
+// Dual band rates need Gemini. SavePacketRate() sets that, so it isn't in the config while such a rate is only tried
+static uint8_t AntennaMode()
+{
+    return triedRate != UINT8_MAX && FHSSuseDualBand ? (uint8_t)TX_RADIO_MODE_GEMINI : config.GetAntennaMode();
+}
+
 static bool inGeminiMode()
 {
-    return isDualRadio() && config.GetAntennaMode() == TX_RADIO_MODE_GEMINI;
+    return isDualRadio() && AntennaMode() == TX_RADIO_MODE_GEMINI;
 }
 
 void switchDiversityAntennas()
@@ -260,7 +291,14 @@ static bool ICACHE_RAM_ATTR ProcessDownlinkPacket(SX12xxDriverCommon::rx_status 
   }
 
 #if defined(MURMUR_ENCRYPT)
-  if (otaPktPtr->std.type == PACKET_TYPE_SESSION) return true;
+  if (otaPktPtr->std.type == PACKET_TYPE_SESSION)
+  {
+    NoAnswerSince_Ms = millis();
+    rxAnswered = true;
+    return true;
+  }
+  tlmSinceRateChange = true;
+  rxMayBeDeaf = false;
 #endif
   LastTLMpacketRecv_Ms = millis();
   LqTQly.add();
@@ -417,10 +455,28 @@ expresslrs_tlm_ratio_e ICACHE_RAM_ATTR UpdateTlmRatioEffective()
   return retVal;
 }
 
+// The packet rate that the TX is on, or changes to as soon as the sync spam is out
+static uint8_t ICACHE_RAM_ATTR WantedRate()
+{
+  const uint8_t tried = triedRate;
+  return tried != UINT8_MAX ? tried : config.GetRate();
+}
+
+uint8_t adjustSwitchModeForAirRate(OtaSwitchMode_e eSwitchMode, uint8_t packetSize);
+
+// The saved switch mode fits the saved rate, but not always the tried one
+static uint8_t ICACHE_RAM_ATTR SwitchModeAt(uint8_t rate)
+{
+  const uint8_t switchMode = config.GetSwitchMode();
+  if (rate != triedRate)
+    return switchMode;
+  return adjustSwitchModeForAirRate((OtaSwitchMode_e)switchMode, get_elrs_airRateConfig(rate)->PayloadLength);
+}
+
 void ICACHE_RAM_ATTR GenerateSyncPacketData(OTA_Sync_s * const syncPtr)
 {
-  const uint8_t SwitchEncMode = config.GetSwitchMode();
-  const uint8_t Index = (syncSpamCounter) ? config.GetRate() : ExpressLRS_currAirRate_Modparams->index;
+  const uint8_t Index = (syncSpamCounter) ? WantedRate() : ExpressLRS_currAirRate_Modparams->index;
+  const uint8_t SwitchEncMode = SwitchModeAt(Index);
 
   if (syncSpamCounter)
     --syncSpamCounter;
@@ -428,7 +484,7 @@ void ICACHE_RAM_ATTR GenerateSyncPacketData(OTA_Sync_s * const syncPtr)
   if (syncSpamCounterAfterRateChange && Index == ExpressLRS_currAirRate_Modparams->index)
   {
     --syncSpamCounterAfterRateChange;
-    if (connectionState == connected) // We are connected again after a rate change.  No need to keep spaming sync.
+    if (connectionState == connected && tlmSinceRateChange) // We are connected again after a rate change.  No need to keep spaming sync.
       syncSpamCounterAfterRateChange = 0;
   }
 
@@ -474,7 +530,7 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
   expresslrs_rf_pref_params_s *const RFperf = get_elrs_RFperfParams(index);
   // Binding always uses invertIQ
   bool invertIQ = InBindingMode || (UID[5] & 0x01);
-  OtaSwitchMode_e newSwitchMode = (OtaSwitchMode_e)config.GetSwitchMode();
+  OtaSwitchMode_e newSwitchMode = (OtaSwitchMode_e)SwitchModeAt(index);
 
   const bool subGHz = RadioBandMod::isB900(ModParams->radio_type);
 
@@ -531,10 +587,26 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
 
   // InitialFreq has been set, so lets also reset the FHSS Idx and Nonce.
   FHSSsetCurrIndex(0);
-  OtaNonce = 0;
 #if defined(MURMUR_ENCRYPT)
+  // An RX that has missed the change away from this rate still counts here for up to DisconnectTimeoutMs. If our new
+  // count fitted its own, it would stay connected, although the channels don't fit. So start half a round of the count
+  // away from it.
+  static expresslrs_mod_settings_s *leftRate;
+  static uint8_t leftNonce;
+  static uint32_t leftMs;
+  const uint8_t oldNonce = OtaNonce;
+  const uint32_t now = millis();
+  OtaNonce = ModParams == leftRate ? (leftNonce + (now - leftMs) * 1000 / interval + 128) & 0xF8 : 0;
+  leftRate = ExpressLRS_currAirRate_Modparams;
+  leftNonce = oldNonce;
+  leftMs = now;
   extern void MurmurResetCounter();
   MurmurResetCounter();
+  tlmSinceRateChange = false;
+  rxAnswered = false;
+  NoAnswerSince_Ms = millis();
+#else
+  OtaNonce = 0;
 #endif
 
   OtaUpdateSerializers(newSwitchMode, ModParams->PayloadLength);
@@ -546,8 +618,18 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
   linkStats.rf_Mode = ModParams->enum_rate;
 
   handset->setPacketInterval(interval * ExpressLRS_currAirRate_Modparams->numOfSends);
-  setConnectionState(disconnected);
+  // Not on every look for the RX, see CheckWaitingRate(): the event would stop a VTX command that waits to be
+  // sent. The backpack needs it in binding mode
+  if (crsfTransmitter.waitingRate == UINT8_MAX || connectionState != disconnected || InBindingMode)
+    setConnectionState(disconnected);
   rfModeLastChangedMS = millis();
+}
+
+// After a packet TXdoneISR() moves on to the next channel. This is for slots in which nothing is sent.
+static void ICACHE_RAM_ATTR hopWithoutPacket()
+{
+  if ((OtaNonce + 1) % ExpressLRS_currAirRate_Modparams->FHSShopInterval == 0)
+    FHSSsetCurrIndex(FHSSptr + 1);
 }
 
 void ICACHE_RAM_ATTR SendRCdataToRF()
@@ -567,6 +649,9 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
     }
     else
     {
+      // The RX goes on hopping. With the right count on other channels it would not notice that it has lost us
+      if (!InBindingMode)
+        hopWithoutPacket();
       return;
     }
   }
@@ -580,6 +665,14 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
 
   const bool isTlmDisarmed = config.GetTlm() == TLM_RATIO_DISARMED;
   uint32_t SyncInterval = (connectionState == connected && !isTlmDisarmed) ? ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalConnected : ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected;
+#if defined(MURMUR_ENCRYPT)
+  // A receiver that restarted in flight can only join on a SYNC. The link counts as lost after five
+  // missing telemetry packets. Don't wait that long, send SYNC often as soon as one is overdue. But
+  // not during a telemetry boost: the next SYNC ends it, and at 1:2 a lost link is noticed soon.
+  if (syncTelemBoostState == stbIdle &&
+    now - LastTLMpacketRecv_Ms > (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval * 3 / 2000U)
+    SyncInterval = ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected;
+#endif
   bool skipSync = InBindingMode ||
     // TLM_RATIO_DISARMED keeps sending sync packets even when armed until the RX stops sending telemetry and the TLM=Off has taken effect
     (isTlmDisarmed && isArmed && (ExpressLRS_currTlmDenom == 1));
@@ -587,7 +680,14 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
   uint8_t NonceFHSSresult = OtaNonce % ExpressLRS_currAirRate_Modparams->FHSShopInterval;
 
   // Sync spam only happens on slot 1 and 2 and can't be disabled
-  if ((syncSpamCounter || (syncSpamCounterAfterRateChange && FHSSonSyncChannel())) && (NonceFHSSresult == 1 || NonceFHSSresult == 2))
+#if defined(MURMUR_ENCRYPT)
+  // At 1:2 slot 2 is telemetry, so use slot 3 instead. The RX goes by 1:2 after every handshake, until it
+  // hears the next SYNC, so in slot 2 it would miss half of the SYNCs that tell it the ratio or a new rate.
+  constexpr uint8_t secondSpamSlot = 3;
+#else
+  constexpr uint8_t secondSpamSlot = 2;
+#endif
+  if ((syncSpamCounter || (syncSpamCounterAfterRateChange && FHSSonSyncChannel())) && (NonceFHSSresult == 1 || NonceFHSSresult == secondSpamSlot))
   {
     otaPkt.std.type = PACKET_TYPE_SYNC;
     GenerateSyncPacketData(OtaIsFullRes ? &otaPkt.full.sync.sync : &otaPkt.std.sync);
@@ -639,7 +739,7 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
       BindingSendCount++;
       // If not in TlmBurst, request a sync packet soon to trigger higher download bandwidth for reply
       if (syncTelemBoostState == stbIdle)
-        syncSpamCounter = 1;
+        RequestSync();
       syncTelemBoostState = stbRequested;
     }
     else
@@ -659,7 +759,7 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
   if (isDualRadio())
   {
     // Single antenna modes: tx on one antenna, and true diversity rx for tlm reception.
-    switch (config.GetAntennaMode())
+    switch (AntennaMode())
     {
     case TX_RADIO_MODE_ANT_1:
       transmittingRadio = SX12XX_Radio_1;
@@ -700,11 +800,22 @@ void ICACHE_RAM_ATTR nonceAdvance()
   extern void MurmurTrackNonce();
   MurmurTrackNonce();
 #endif
-  if ((OtaNonce + 1) % ExpressLRS_currAirRate_Modparams->FHSShopInterval == 0)
-  {
-    ++FHSSptr;
-  }
+  hopWithoutPacket();
 }
+
+#if defined(MURMUR_ENCRYPT)
+// The RX goes on counting and hopping while the handset is silent, so the TX does the same. If its count stood still, it
+// would fit again after 256 slots, but on other channels. The few packets on channels that are the same by chance would
+// then keep the RX from noticing, and control would never come back.
+static void ICACHE_RAM_ATTR countSilently()
+{
+  if (InBindingMode || !MurmurSessionReady())
+    return;
+  // The slot skipped for telemetry has passed, and skipping another one could skip a hop
+  TelemetryRcvPhase = ttrpTransmitting;
+  nonceAdvance();
+}
+#endif
 
 /*
  * Called as the TOCK timer ISR when there is a CRSF connection from the handset
@@ -718,6 +829,14 @@ void ICACHE_RAM_ATTR timerCallback()
     return;
   }
 
+#if defined(MURMUR_ENCRYPT)
+  if (connectionState == noCrossfire)
+  {
+    countSilently();
+    return;
+  }
+#endif
+
   // Sync OpenTX to this point
   if (!(OtaNonce % ExpressLRS_currAirRate_Modparams->numOfSends))
   {
@@ -726,7 +845,12 @@ void ICACHE_RAM_ATTR timerCallback()
 
   // Do not transmit or advance FHSS/Nonce until in disconnected/connected state
   if (connectionState == awaitingModelId)
+  {
+#if defined(MURMUR_ENCRYPT)
+    countSilently();
+#endif
     return;
+  }
 
   // Tx Antenna Diversity
   if ((OtaNonce % ExpressLRS_currAirRate_Modparams->numOfSends == 0 || // Swicth with new packet data
@@ -773,7 +897,9 @@ void ICACHE_RAM_ATTR timerCallback()
 
 static void UARTdisconnected()
 {
+#if !defined(MURMUR_ENCRYPT)
   hwTimer::stop();
+#endif
   setConnectionState(noCrossfire);
   // Since not going from connected -> disconnected, set LQ=0 to make sure the handset knows we stopped TXing when it comes back
   linkStats.uplink_Link_quality = 0;
@@ -783,6 +909,14 @@ static void UARTconnected()
 {
   webserverPreventAutoStart = true;
   rfModeLastChangedMS = millis(); // force syncspam on first packets
+#if defined(MURMUR_ENCRYPT)
+  UartConnected_Ms = rfModeLastChangedMS;
+  rxAnswered = false;
+  NoAnswerSince_Ms = rfModeLastChangedMS;
+  // Not if only the handset was away and the RX missed the last rate change: then it isn't here
+  if (tlmSinceRateChange || !MurmurSessionReady())
+    rxMayBeDeaf = true;
+#endif
 
   auto index = adjustPacketRateForBaud(config.GetRate());
   config.SetRate(index);
@@ -825,16 +959,23 @@ static void ChangeRadioParams()
 {
   ModelUpdatePending = false;
   ResetPower(); // Call before SetRFLinkRate(). The LR1121 Radio lib can now set the correct output power in Config().
-  SetRFLinkRate(config.GetRate());
+  SetRFLinkRate(WantedRate());
   LbtEnableIfRequired();
 }
+
+static uint8_t SyncSpamAmountBeforeChange();
 
 void ModelUpdateReq()
 {
   // Force synspam with the current rate parameters in case already have a connection established
   if (config.SetModelId(crsfTransmitter.modelId))
   {
-    syncSpamCounter = syncSpamAmount;
+#if defined(MURMUR_ENCRYPT)
+    crsfTransmitter.SetWaitingRate(UINT8_MAX); // it was picked for the model before
+    triedRate = UINT8_MAX;
+#endif
+    // The new model can have another packet rate. Without a link a long announcement only delays the start
+    syncSpamCounter = connectionState == connected ? SyncSpamAmountBeforeChange() : syncSpamAmount;
     syncSpamCounterAfterRateChange = syncSpamAmountAfterRateChange;
     ModelUpdatePending = true;
   }
@@ -1015,14 +1156,128 @@ void clearOTAQueue()
     otaConnector.resetOutputQueue();
 }
 
+/***
+ * @brief How many SYNCs announce a config change. An RX that misses them all after a rate change
+ * stays on the old rate, so send up to 10 for that, or at fast rates as many as fit in 90ms: the RX
+ * also saves the new rate in that time. One that hears the first has no RC until the TX follows,
+ * and tries the old rate again after about 4 hop cycles at the new one. So send more than
+ * syncSpamAmount only if the last goes out within 120ms and one hop cycle of the first.
+ */
+static uint8_t SyncSpamAmountBeforeChange()
+{
+#if defined(MURMUR_ENCRYPT)
+  const auto *current = ExpressLRS_currAirRate_Modparams; // nullptr if the radio failed to start
+  if (current && WantedRate() != current->index)
+  {
+    const auto *next = get_elrs_airRateConfig(WantedRate());
+    const bool secondBand = FHSSusableChannelsDual && RadioBandMod::isB2G4(next->radio_type);
+    const uint32_t channels = secondBand ? FHSSusableChannelsDual : FHSSusableChannels;
+    const uint32_t hopCycle = channels * next->FHSShopInterval * next->interval;
+    const uint32_t syncInterval = 2 * current->interval; // slots 1 and 3 of a hop, or 1 if it has only two
+    const uint32_t afterFirst = std::min<uint32_t>(120000, hopCycle) / syncInterval;
+    return constrain(1 + afterFirst, syncSpamAmount, std::max<uint32_t>(10, 1 + 90000 / syncInterval));
+  }
+#endif
+  return syncSpamAmount;
+}
+
 void SetSyncSpam()
 {
   // Send sync spam if a UI device has requested to and the config has changed
   if (config.IsModified())
   {
-    syncSpamCounter = syncSpamAmount;
+    syncSpamCounter = SyncSpamAmountBeforeChange();
     syncSpamCounterAfterRateChange = syncSpamAmountAfterRateChange;
   }
+}
+
+/***
+ * @brief When the TX restarts, a connected RX loses the slot count and hears nothing until its disconnect
+ * timeout. A rate change in that time would leave it on the old rate for good. So this is true after a
+ * start until the RX has answered, or for three of these timeouts: one until the RX notices, two to find
+ * the TX again on a weak link.
+ */
+bool RxMayMissRateChange()
+{
+#if defined(MURMUR_ENCRYPT)
+  return connectionState == noCrossfire ||
+    (rxMayBeDeaf && millis() - UartConnected_Ms < 3U * get_elrs_RFperfParams(config.GetRate())->DisconnectTimeoutMs);
+#else
+  return false;
+#endif
+}
+
+/***
+ * @brief The packet rate that the pilot picked while RxMayMissRateChange()
+ *
+ * The RX can be on the old rate and miss the change, or already be on the picked one, because it missed a
+ * change before the start and the pilot goes back. So go to the picked rate at once, and if no answer comes,
+ * look on both in turns. That never costs control: without an answer there are no session keys, and without
+ * them the RX gets no channels at any rate. Stay where the RX is just answering, and on the old rate if there
+ * are keys already, because only the handset was away.
+ *
+ * Every move is announced, so that an RX that has just heard the TX comes along. The picked rate is saved
+ * when the RX has answered there, or when it can hear the change. If the TX restarts before that, it has
+ * to come back on the rate of the RX.
+ */
+static void CheckWaitingRate()
+{
+#if defined(MURMUR_ENCRYPT)
+  static uint8_t lastPicked = UINT8_MAX;
+  const uint8_t waiting = crsfTransmitter.waitingRate;
+  if (waiting == UINT8_MAX)
+  {
+    lastPicked = UINT8_MAX;
+    return;
+  }
+  // While binding, the current rate is the binding rate
+  if (InBindingMode || ModelUpdatePending)
+    return;
+
+  const uint8_t picked = adjustPacketRateForBaud(waiting);
+  const bool isThere = picked == ExpressLRS_currAirRate_Modparams->index;
+  // Long enough for an RX on a weak link to hear a SYNC and to answer
+  const uint32_t lookTime = std::max<uint32_t>(1000, 64 * ExpressLRS_currAirRate_Modparams->interval / 1000);
+  const uint32_t noAnswerSince = NoAnswerSince_Ms; // read it before millis(), the interrupt can change it
+  const bool noAnswer = millis() - noAnswerSince > lookTime;
+  const bool answering = rxAnswered && !noAnswer;
+
+  // When the time is over, don't leave an RX that is just answering. Telemetry follows soon
+  const bool save = RxMayMissRateChange() ? isThere && rxAnswered && MurmurSessionReady()
+                                          : isThere || !rxMayBeDeaf || !answering;
+  if (save)
+  {
+    crsfTransmitter.SavePacketRate(picked);
+    triedRate = UINT8_MAX;
+    if (crsfTransmitter.waitingRate == waiting) // or the screen's menu, on the other core, has just set another one
+      crsfTransmitter.SetWaitingRate(UINT8_MAX);
+  }
+  else
+  {
+    if (connectionState != disconnected)
+      return;
+
+    const uint8_t saved = config.GetRate();
+    const uint8_t wanted = WantedRate();
+    uint8_t next = wanted;
+    if (!answering && (wanted != saved || !MurmurSessionReady()))
+    {
+      if (picked != lastPicked)
+        next = picked;
+      else if (noAnswer)
+        next = wanted == saved ? picked : saved;
+    }
+    lastPicked = picked;
+    if (next == wanted)
+      return;
+    triedRate = next == saved ? UINT8_MAX : next;
+  }
+
+  // CheckConfigChangePending() goes to WantedRate() after the sync spam, also if there is nothing to save
+  syncSpamCounter = SyncSpamAmountBeforeChange();
+  syncSpamCounterAfterRateChange = syncSpamAmountAfterRateChange;
+  ModelUpdatePending = true;
+#endif
 }
 
 static void SendRxWiFiOverMSP()
@@ -1092,7 +1347,7 @@ static void ExitBindingMode()
 
   UARTconnected();
 
-  SetRFLinkRate(config.GetRate()); //return to original rate
+  SetRFLinkRate(WantedRate()); //return to original rate
 
   DBGLN("Exiting binding mode");
 }
@@ -1579,7 +1834,7 @@ void loop()
 #if defined(MURMUR_ENCRYPT)
   MurmurPoll(now);
   if (MurmurSessionChanged())
-    syncSpamCounter = 1; // as the TLM boost does
+    RequestSync(); // as the TLM boost does
 #endif
 
   HandleUARTout(); // Only used for non-CRSF output
@@ -1613,6 +1868,7 @@ void loop()
   }
 
   CheckReadyToSend();
+  CheckWaitingRate();
   CheckConfigChangePending();
   DynamicPower_Update(now);
   VtxPitmodeSwitchUpdate();

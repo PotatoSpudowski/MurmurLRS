@@ -9,6 +9,7 @@
 #include "CRSFParameters.h"
 #include "MeanAccumulator.h"
 #include "PFD.h"
+#include "PWM.h"
 #include "dynpower.h"
 #include "freqTable.h"
 #include "msp.h"
@@ -856,10 +857,46 @@ void ICACHE_RAM_ATTR HWtimerCallbackTock()
 }
 
 #if defined(MURMUR_ENCRYPT)
+static volatile bool murmurSavedAhead; // the saved rate was only announced, the TX has not been heard there yet
+static bool murmurSavedTooLate; // the TX did not turn up on such a rate in time, so don't save ahead again
 static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResyncCounter()
-static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, rate a SYNC moved us to
+static volatile uint32_t murmurTentativeMillis; // when a SYNC started this connection
+static uint32_t murmurFragmentMillis; // when fragments that fit together came in last
+static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, other rate the TX may be on
+static bool murmurAltIsOld; // the other rate is the one we came from, not one a SYNC moved us to
 static uint8_t murmurSeenRate; // rate the locked-rate fallback last saw
 static uint32_t murmurAltSince; // when the locked receiver last changed rate
+// Wait at least this long for a SYNC on either rate. With few hop channels or at 1000Hz, 4 hop
+// cycles can be over before the TX has announced a change and saved it. The TX then sends one
+// SYNC, and if that is lost, the next one can take almost 2 s.
+static constexpr uint32_t murmurMinRateWait = 2000;
+// The pilot may go straight back to the old rate. A receiver that misses that would stay on the new
+// one for good, so it also tries the old rate until the new one has worked for this long.
+static constexpr int32_t murmurOldRateMemory = 10000;
+// A restarted receiver can't check any packet until it has a SYNC, and the TX takes up to 2 s to
+// notice the restart and send them often. So while searching all rates, wait at least this long
+// where its packets come in. Coming back to that rate can take half a minute.
+static constexpr uint32_t murmurHeardWait = 5000;
+static volatile bool murmurHeard; // packets have come in since the search moved to this rate, and they fit it
+
+// Rates with the same modulation hear each other: the packets of 200Hz Full come in at 250Hz too, and the
+// wait would be in vain. There they are not a whole number of slots apart, or go on when the TX would have
+// hopped already.
+static void ICACHE_RAM_ATTR murmurHear(uint32_t const timeUs)
+{
+    static uint32_t first; // packet since the TX came to this channel
+    uint32_t const slot = ExpressLRS_currAirRate_Modparams->interval;
+    uint32_t const since = timeUs - first;
+    bool const isFirst = since >= 2 * slot * ExpressLRS_currAirRate_Modparams->FHSShopInterval;
+    if (isFirst)
+        first = timeUs;
+    // Right after the start any packet will do, because this rate worked last. With one radio on each band,
+    // the two copies of a packet don't end at the same time.
+    if (isFirst || RFmodeCycleMultiplier != 1 || FHSSuseDualBand)
+        murmurHeard = true;
+    else if (since > 1500) // not just the same packet from the second radio
+        murmurHeard = since + 500 < 4 * slot && (since + 500) % slot <= 1000;
+}
 
 // Authenticated packets in the last half second, decrypted at OtaNonce itself, prove
 // our nonce and FHSS position. The TX's current SYNC always agrees with them, so one
@@ -871,6 +908,64 @@ static bool ICACHE_RAM_ATTR murmurLinkProven(uint32_t now)
 {
     return connectionState != disconnected && MurmurNonceAligned() && now - LastValidPacket < 500;
 }
+
+// Some rates have the same modulation, for example 200Hz and 50Hz DVDA. After a change between two
+// of them we can still hear the TX on the old rate, where it goes on announcing the change for up to
+// 120ms. Don't take such a SYNC for one of the new rate: when the TX changes, its nonce and its
+// hopping start again at 0. Until then both go on from the first announcement.
+static bool ICACHE_RAM_ATTR murmurOldRateSync(uint8_t rateIdx, OTA_Sync_s const * const otaSync)
+{
+    static uint32_t announcedMicros;
+    static const expresslrs_mod_settings_s *oldRate; // nullptr: no change announced
+    static uint8_t announcedNonce, announcedFhss;
+
+    const uint32_t now = micros();
+    if (rateIdx != ExpressLRS_currAirRate_Modparams->index)
+    {
+        // If the SYNC does not fit our own count, the TX is on that rate already
+        const bool inStep = connectionState == connected
+            && otaSync->nonce == OtaNonce && otaSync->fhssIndex == FHSSgetCurrIndex();
+        oldRate = inStep ? ExpressLRS_currAirRate_Modparams : nullptr;
+        announcedMicros = now;
+        announcedNonce = otaSync->nonce;
+        announcedFhss = otaSync->fhssIndex;
+        return false;
+    }
+
+    const uint32_t passed = now - announcedMicros;
+    if (passed > 200000)
+        oldRate = nullptr;
+    if (oldRate == nullptr || connectionState != disconnected)
+        return false;
+    const uint32_t nonce = announcedNonce + (passed + oldRate->interval / 2) / oldRate->interval;
+    const uint32_t hops = nonce / oldRate->FHSShopInterval - announcedNonce / oldRate->FHSShopInterval;
+    return otaSync->nonce == (uint8_t)nonce && otaSync->fhssIndex == (announcedFhss + hops) % FHSSgetSequenceCount();
+}
+
+// Stop the slot timer just after a tock(), when no packet is about to end. A tock() that sends
+// telemetry can take longer than 250us itself, so don't wait past the next one.
+static void murmurStopTimer()
+{
+    const uint32_t lastTock = PFDloop.getIntEventTime();
+    if (hwTimer::running)
+    {
+        // The web server runs in its own task and may stop the timer meanwhile
+        while(hwTimer::running && micros() - lastTock > 250 && PFDloop.getIntEventTime() == lastTock);
+        hwTimer::stop();
+    }
+    // An ESP8285 stops its servo outputs after 50ms without this, and a save often follows
+    PWM.feedWatchdog();
+}
+
+// The link is lost, or a SYNC that does not fit starts it over
+static void ICACHE_RAM_ATTR murmurConnectionEnds()
+{
+    if (connectionState != connected)
+        return;
+    murmurSeenRate = UINT8_MAX; // cycleRfMode() starts with a full wait on this rate
+    if ((int32_t)(LastValidPacket - GotConnectionMillis) > murmurOldRateMemory)
+        murmurAltRate = murmurLockedRate;
+}
 #endif
 
 void LostConnection(bool resumeRx)
@@ -878,9 +973,14 @@ void LostConnection(bool resumeRx)
     DBGLN("lost conn fc=%d fo=%d", FreqCorrection, hwTimer::getFreqOffset());
 
 #if defined(MURMUR_ENCRYPT)
+    // Do this while still connected. Once disconnected, a SYNC that arrives before the next tock()
+    // would start a new connection, which the rest of this function then cuts short.
+    if (!InBindingMode)
+        murmurStopTimer();
     extern void MurmurResetCounter();
     MurmurResetCounter();
     if (connectionState != disconnected) murmurLostMillis = millis();
+    murmurConnectionEnds();
 #endif
 
     setConnectionState(disconnected); //set lost connection
@@ -914,6 +1014,10 @@ void LostConnection(bool resumeRx)
 
 void ICACHE_RAM_ATTR TentativeConnection(unsigned long now)
 {
+#if defined(MURMUR_ENCRYPT)
+    murmurConnectionEnds();
+    murmurTentativeMillis = now;
+#endif
     PFDloop.reset();
     setConnectionState(tentative);
     connectionHasModelMatch = false;
@@ -928,6 +1032,9 @@ void ICACHE_RAM_ATTR TentativeConnection(unsigned long now)
 
     // Use this rate as the initial rate next time if we connected on it
     config.SetRateInitialIdx(ExpressLRS_nextAirRateIndex);
+#if defined(MURMUR_ENCRYPT)
+    murmurSavedAhead = ExpressLRS_nextAirRateIndex != ExpressLRS_currAirRate_Modparams->index;
+#endif
     // And stop counting toward binding mode
     if (config.GetPowerOnCounter() != 0)
     {
@@ -945,10 +1052,18 @@ void GotConnection(unsigned long now)
         return; // Already connected
     }
 
-    LockRFmode = firmwareOptions.lock_on_first_connection;
 #if defined(MURMUR_ENCRYPT)
-    murmurLockedRate = murmurAltRate = murmurSeenRate = ExpressLRS_currAirRate_Modparams->index;
+    const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
+    if (LockRFmode && rate != murmurLockedRate)
+    {
+        murmurAltRate = murmurLockedRate;
+        murmurAltIsOld = true;
+    }
+    else if (!murmurAltIsOld) // after a dropout, keep the old rate if we still remember it
+        murmurAltRate = rate;
+    murmurLockedRate = murmurSeenRate = rate;
 #endif
+    LockRFmode = firmwareOptions.lock_on_first_connection;
 
     setConnectionState(connected); //we got a packet, therefore no lost connection
     RXtimerState = tim_tentative;
@@ -1071,6 +1186,13 @@ static void ICACHE_RAM_ATTR updateSwitchModePendingFromOta(uint8_t newSwitchMode
         return;
     }
 
+#if defined(MURMUR_ENCRYPT)
+    // The switch is decided and only waits for loop(). Another SYNC can arrive first, for
+    // example while murmurSaveTentative() waits for the slot to end. Don't ask for a new confirm.
+    if (SwitchModePending == newSwitchMode + 1)
+        return;
+#endif
+
     // One is added to the mode because SwitchModePending==0 means no switch pending
     // and that's also a valid switch mode. The 1 is removed when this is handled.
     // A negative SwitchModePending means not to switch yet
@@ -1119,6 +1241,8 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
 
 #if defined(MURMUR_ENCRYPT)
     if (murmurLinkProven(now) && (otaSync->nonce != OtaNonce || otaSync->fhssIndex != FHSSgetCurrIndex()))
+        return false;
+    if (murmurOldRateSync(proposedRateIdx, otaSync))
         return false;
 #endif
 
@@ -1213,6 +1337,10 @@ bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
         return false;
     }
     uint32_t const beginProcessing = micros();
+#if defined(MURMUR_ENCRYPT)
+    if (connectionState == disconnected)
+        murmurHear(beginProcessing);
+#endif
 
     OTA_Packet_s * const otaPktPtr = (OTA_Packet_s * const)Radio.RXdataBuffer;
     OTA_Packet_s * const otaPktPtrSecond = (OTA_Packet_s * const)Radio.RXdataBufferSecond;
@@ -1231,6 +1359,14 @@ bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
     // the TX's end of the period so telemetry is received by the TX in the correct period. For all others,
     // schedule TOCK to be PACKET_TO_TOCK_SLACK (us) after RX packet reception.
     int32_t slack = std::max(ExpressLRS_currAirRate_Modparams->interval - 2 * ExpressLRS_currAirRate_RFperfParams->TOA, (int32_t)PACKET_TO_TOCK_SLACK);
+#if defined(MURMUR_ENCRYPT)
+    // While the signal is lost the timer runs on its own. When it gets ahead, the TOCK of this packet's
+    // slot comes before the packet, which then decrypts with the count of the slot before. The next TOCK
+    // is due a whole period later. Without this it would look almost a period late, and the correction
+    // would run through a slot that the TX does not have.
+    if ((otaPktPtr->std.type == PACKET_TYPE_RCDATA || otaPktPtr->std.type == PACKET_TYPE_DATA) && !MurmurNonceAligned())
+        slack += ExpressLRS_currAirRate_Modparams->interval;
+#endif
     PFDloop.extEvent(beginProcessing + slack);
 
     doStartTimer = false;
@@ -1326,6 +1462,10 @@ bool ICACHE_RAM_ATTR RXdoneISR(SX12xxDriverCommon::rx_status const status)
         if (doStartTimer)
         {
             doStartTimer = false;
+            // When the TX has restarted, the timer of the lost connection can still run, with slots that start
+            // at another time than the new ones. At 1:2 no packet would come through to correct that.
+            hwTimer::stop();
+            hwTimer::phaseShift(0);
             hwTimer::resume(); // will throw an interrupt immediately
         }
 
@@ -1785,21 +1925,54 @@ static void cycleRfMode(unsigned long now)
         return;
 
 #if defined(MURMUR_ENCRYPT)
+    // The TX is on this rate, so stay for as long as its SYNCs arrive. Keying the session can take
+    // longer than the wait below, because the TX first has to notice that the RX has restarted.
+    if (connectionState == tentative)
+        return;
+
     // A locked receiver keeps the rate it connected on, but a SYNC can move it. If
     // nothing answers there, alternate with the locked rate, so the receiver always
-    // returns to the rate it connected on.
+    // returns to the rate it connected on. After a change, alternate with the old rate
+    // for a while, but stay there only for as long as it takes to hear one SYNC.
     if (LockRFmode && connectionState == disconnected)
     {
         const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
+        // After a change, the TX sends one SYNC per hop cycle. If one and a half cycles on a rate that it
+        // has only announced so far bring none, it has probably gone back.
+        const uint32_t noAnswer = cycleInterval * 3 / 2;
+        const bool isOldRate = murmurSavedAhead ? rate == murmurLockedRate : murmurAltIsOld && rate == murmurAltRate;
+        const uint32_t wait = isOldRate
+            ? cycleInterval + ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected
+            : std::max(murmurSavedAhead ? noAnswer : 4 * cycleInterval, murmurMinRateWait);
+        const uint32_t waited = now - murmurAltSince;
         // Its own timer, restarted on every rate change: tentative connections and
         // aborted syncs restart RFmodeLastCycled, so that one could never run out.
         if (rate != murmurSeenRate)
         {
-            murmurSeenRate = rate; // just moved: give this rate a full period
+            murmurSeenRate = rate; // just moved or lost the link: give this rate a full period
             murmurAltSince = now;
-            if (rate != murmurLockedRate) murmurAltRate = rate;
+            if (rate != murmurLockedRate)
+            {
+                murmurAltRate = rate;
+                murmurAltIsOld = false;
+            }
+            return;
         }
-        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > 4 * cycleInterval)
+        // The TX is there within 0.3s and sends a SYNC at once. If a slow save makes us miss that one, the
+        // next takes a whole hop cycle, so from now on save on the new link again.
+        if (murmurSavedAhead && waited > 300)
+            murmurSavedTooLate = true;
+        if (murmurSavedAhead && waited > std::max(noAnswer, (uint32_t)1000))
+        {
+            // The TX does not answer on the new rate. Next time, start on the one that worked.
+            // A TX that has just arrived sends SYNC once per cycle, this is halfway between two of them.
+            config.SetRateInitialIdx(murmurLockedRate);
+            if (!murmurSavedAhead) // it did just now, in the radio's interrupt
+                config.SetRateInitialIdx(ExpressLRS_nextAirRateIndex);
+            else if (config.IsModified())
+                return; // save it first: the time on the other rate is only just enough for one SYNC
+        }
+        if (murmurAltRate != murmurLockedRate && waited > wait)
         {
             murmurSeenRate = rate == murmurLockedRate ? murmurAltRate : murmurLockedRate;
             murmurAltSince = now;
@@ -1811,6 +1984,9 @@ static void cycleRfMode(unsigned long now)
         }
         return;
     }
+
+    if (murmurHeard && now - RFmodeLastCycled <= murmurHeardWait)
+        return;
 #endif
 
     // Actually cycle the RF mode if not LOCK_ON_FIRST_CONNECTION
@@ -1820,6 +1996,9 @@ static void cycleRfMode(unsigned long now)
         LastSyncPacket = now;           // reset this variable
         // Display the current air rate to the user as an indicator something is happening
         SetRFLinkRate(scanIndex % RATE_MAX, false); // switch between rates
+#if defined(MURMUR_ENCRYPT)
+        murmurHeard = false;
+#endif
         LQCalc.reset100();
         LQCalcDVDA.reset100();
         scanIndex++;
@@ -2121,10 +2300,94 @@ static void updateSwitchMode()
     SwitchModePending = 0;
 }
 
+#if defined(MURMUR_ENCRYPT)
+// The first SYNC of a connection changes settings: the start rate, the power on counter. The
+// timer and the radio have to stop for the 5 to 100 ms it takes to save them. Dropping the
+// connection as well would cost 1 to 3 s more, until the next SYNC. The TX keeps sending, so
+// count the slots that pass and carry on at its next hop. No control is lost, because it only
+// starts once we are connected. Returns false if the connection has to be dropped after all.
+static bool murmurSaveTentative()
+{
+    const expresslrs_mod_settings_s * const rate = ExpressLRS_currAirRate_Modparams;
+    if (connectionState != tentative || !hwTimer::running || rate->index != ExpressLRS_nextAirRateIndex)
+        return false;
+
+    murmurStopTimer();
+    Radio.SetTxIdleMode();
+
+    const uint32_t changes = config.Commit();
+    devicesTriggerEvent(changes);
+    LbtEnableIfRequired();
+
+    // Do what the missed tocks would have done, up to the next one that hops. That one is
+    // left to the timer, because HandleFHSS() then also sets the channel.
+    extern void MurmurTrackNonce();
+    // The timer started right at the end of the SYNC. Only packets that pass the check move it
+    // to its place behind them, and until then a small drift can make it count one of them
+    // twice. The SYNC says where that place is, so go there at once. It can be more than half a
+    // slot away (F500), so first find out how long after the end of a packet the tocks come.
+    const int32_t slack = std::max(rate->interval - 2 * ExpressLRS_currAirRate_RFperfParams->TOA, (int32_t)PACKET_TO_TOCK_SLACK);
+    int32_t behind = (int32_t)(PFDloop.getIntEventTime() + slack - PFDloop.getExtEventTime()) % rate->interval;
+    if (behind > rate->interval * 3 / 4)
+        behind -= rate->interval;
+    else if (behind < -rate->interval / 4)
+        behind += rate->interval;
+    hwTimer::phaseShift(0); // included here
+    uint32_t nextTock = PFDloop.getIntEventTime() + rate->interval + slack - behind;
+    while ((int32_t)(nextTock - micros()) < 500 || (uint8_t)(OtaNonce + 1) % rate->FHSShopInterval != 0)
+    {
+        OtaNonce++;
+        MurmurTrackNonce();
+        if (OtaNonce % rate->FHSShopInterval == 0)
+            FHSSgetNextFreq();
+        nextTock += rate->interval;
+    }
+    while ((int32_t)(nextTock - micros()) > 100)
+        PWM.feedWatchdog();
+
+    // WiFi runs in its own task and may have stopped the radio by now
+    if (connectionState != tentative)
+        return true;
+    // These restart the serial port or need a new SYNC
+    if (changes & (EVENT_CONFIG_SERIAL_CHANGE | EVENT_CONFIG_PWM_CHANGE | EVENT_CONFIG_UID_CHANGED))
+        return false;
+
+    alreadyTLMresp = false;
+    PFDloop.reset();
+    Radio.RXnb();
+    while ((int32_t)(nextTock - micros()) > 0);
+    hwTimer::resume(); // will throw that tock immediately
+    return true;
+}
+
+// The TX has announced another rate. Save it before the change, while the TX still announces it and
+// there is nothing else to hear: a receiver that loses power before the save starts on the old rate and
+// has to search. The save, about 35ms on an ESP8285, has to end before the TX changes, 90ms after its
+// first announcement. So that one must not be lost: 99 of the last 100 packets allow for one loss.
+// Otherwise, also right after connecting or once a save has taken too long, save on the new link.
+static bool murmurCanSaveAhead()
+{
+    return LockRFmode && connectionState == connected && !murmurSavedTooLate && LQCalc.getLQRaw() >= 99
+        && ExpressLRS_nextAirRateIndex != ExpressLRS_currAirRate_Modparams->index
+        && ExpressLRS_nextAirRateIndex != config.GetRateInitialIdx();
+}
+#endif
+
 static void CheckConfigChangePending()
 {
+#if defined(MURMUR_ENCRYPT)
+    if (murmurCanSaveAhead())
+    {
+        config.SetRateInitialIdx(ExpressLRS_nextAirRateIndex);
+        murmurSavedAhead = true;
+    }
+#endif
     if (config.IsModified() && !InBindingMode && connectionState < NO_CONFIG_SAVE_STATES)
     {
+#if defined(MURMUR_ENCRYPT)
+        if (murmurSaveTentative())
+            return;
+#endif
         LostConnection(false);
         uint32_t changes = config.Commit();
         devicesTriggerEvent(changes);
@@ -2264,7 +2527,7 @@ void loop()
 {
     unsigned long now = millis();
 #if defined(MURMUR_ENCRYPT)
-    MurmurPoll(now);
+    const MurmurLink::Heard handshakeHeard = MurmurPoll(now);
 #endif
 
     if (DataUlReceiver.HasFinishedData())
@@ -2281,13 +2544,22 @@ void loop()
 
     CheckConfigChangePending();
     executeDeferredFunction(micros());
+#if defined(MURMUR_ENCRYPT)
+    // A SYNC sets its times from the radio's interrupt, and saving settings takes a while. A clock
+    // older than theirs would look like a timeout below and end the new connection.
+    now = millis();
+#endif
 
     if (connectionState > MODE_STATES)
     {
         return;
     }
 
-    if ((connectionState != disconnected) && (ExpressLRS_currAirRate_Modparams->index != ExpressLRS_nextAirRateIndex)) // forced change
+    if ((connectionState != disconnected) && (ExpressLRS_currAirRate_Modparams->index != ExpressLRS_nextAirRateIndex) // forced change
+#if defined(MURMUR_ENCRYPT)
+        && !murmurCanSaveAhead() // CheckConfigChangePending() does this change
+#endif
+        )
     {
         DBGLN("Req air rate change %u->%u", ExpressLRS_currAirRate_Modparams->index, ExpressLRS_nextAirRateIndex);
         LostConnection(true);
@@ -2295,7 +2567,34 @@ void loop()
         RFmodeLastCycled = now;         // reset this variable to stop rf mode switching and add extra time
     }
 
-    if (connectionState == tentative && (now - LastSyncPacket > ExpressLRS_currAirRate_RFperfParams->RxLockTimeoutMs))
+#if defined(MURMUR_ENCRYPT)
+    // Without keys, the RX can only tell from a SYNC that it is in step with the TX, and with many hop
+    // channels or at a slow rate the next one is seconds away. A whole message of the handshake shows
+    // it as well, so don't end the connection while the handshake makes progress. On a very weak link a
+    // whole message takes longer than the timeout, but some of its fragments come in all the time.
+    if (handshakeHeard != MurmurLink::Nothing && connectionState == tentative)
+    {
+        murmurFragmentMillis = now;
+        if (handshakeHeard == MurmurLink::Message && (int32_t)(now - LastSyncPacket) > 0)
+            LastSyncPacket = now;
+        // The TX listens in every other slot until there are keys. It says so in a single SYNC, and if
+        // that one is lost, our answer would go out at the old ratio, a fragment every 64 slots.
+        if (!MurmurSessionReady() && ExpressLRS_currTlmDenom != 2)
+        {
+            ExpressLRS_currTlmDenom = 2;
+            telemBurstValid = false;
+        }
+    }
+#endif
+
+    // A SYNC may have come in since the clock was read. The difference is negative then, not a timeout.
+    if (connectionState == tentative && ((int32_t)(now - LastSyncPacket) > (int32_t)ExpressLRS_currAirRate_RFperfParams->RxLockTimeoutMs)
+#if defined(MURMUR_ENCRYPT)
+        // Fragments get half the time. That is plenty while they come in, and when the TX is gone, the RX
+        // hardly ever starts to look for it later than without them.
+        && now - murmurFragmentMillis > ExpressLRS_currAirRate_RFperfParams->RxLockTimeoutMs / 2
+#endif
+        )
     {
         DBGLN("Bad sync, aborting");
         LostConnection(true);
@@ -2306,17 +2605,23 @@ void loop()
     cycleRfMode(now);
 
     uint32_t localLastValidPacket = LastValidPacket; // Required to prevent race condition due to LastValidPacket getting updated from ISR
-    if ((connectionState == connected) && ((int32_t)ExpressLRS_currAirRate_RFperfParams->DisconnectTimeoutMs < (int32_t)(now - localLastValidPacket))) // check if we lost conn.
+    if ((connectionState == connected) && (((int32_t)ExpressLRS_currAirRate_RFperfParams->DisconnectTimeoutMs < (int32_t)(now - localLastValidPacket)) // check if we lost conn.
+#if defined(MURMUR_ENCRYPT)
+        || MurmurOutOfStep() // only a SYNC tells where the TX is
+#endif
+        ))
     {
         LostConnection(true);
     }
 
-    if (
+    // The state comes first: a SYNC in between would otherwise start a connection with the times of the one before
+    if ((connectionState == tentative) &&
 #if defined(MURMUR_ENCRYPT)
-        MurmurHasAuthenticatedData() &&
+        // Since the SYNC, not from a connection before it. That one is about to time out if the TX has restarted
+        MurmurHasAuthenticatedData() && (int32_t)(LastValidPacket - murmurTentativeMillis) >= 0 &&
         (now - LastValidPacket <= ExpressLRS_currAirRate_RFperfParams->DisconnectTimeoutMs) &&
 #endif
-        (connectionState == tentative) && (abs(LPF_OffsetDx.value()) <= 10) && (LPF_Offset.value() < 100) && (LQCalc.getLQRaw() > minLqForChaos())) //detects when we are connected
+        (abs(LPF_OffsetDx.value()) <= 10) && (LPF_Offset.value() < 100) && (LQCalc.getLQRaw() > minLqForChaos())) //detects when we are connected
     {
         GotConnection(now);
     }

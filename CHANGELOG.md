@@ -8,7 +8,20 @@ All notable changes to MurmurLRS are documented here.
 
 - Add forward secrecy ([#14](https://github.com/PotatoSpudowski/MurmurLRS/issues/14)). Each session's keys come from an ephemeral X25519 key exchange, authenticated with the binding-phrase key and combined with it. Both ends erase the ephemeral secrets once the session starts, so a binding phrase learned later does not decrypt recorded traffic. The handshake grows from 22 to 29 packets before retries.
 - Fix handshake states in which the transmitter could wait without limit for a receiver that was already in another key exchange. It now starts a new handshake.
-- Fix a reconnect that could take up to about 3 s longer than in v0.11.0: one stray handshake message no longer makes the transmitter drop a key exchange that is about to finish.
+- Fix a reconnect that could take up to 2.2 s longer than in v0.11.0: one stray handshake message no longer makes the transmitter drop a key exchange that is about to finish.
+- Fix packet rate changes that a receiver on a weak link missed. The transmitter announces a change with more SYNC packets (10 instead of 3 at 200 Hz), then sends SYNC on the new rate until the receiver answers.
+- Fix control that stayed away for seconds after a packet rate change or a receiver restart. The receiver keeps its new connection while it saves the rate, saves it before the change on a good link, and waits longer on a rate where its packets come in.
+- Fix telemetry that never came back after a signal loss of more than 10 to 20 s, depending on the packet rate, and control that came back late when a rate change failed. Both ends now search for the other end's packet count in the background.
+- Fix control that could stay away for good when the pilot changed the packet rate in the first seconds after the transmitter had restarted. The receiver can't hear the change then and stays on the old rate. The transmitter now looks for it on both rates in turns, and saves the new one when the receiver has answered.
+- Fix control that sometimes came back about 2 s later than it could after a transmitter restart. The receiver had heard the transmitter early, but still used the slot timing and the timeout of the old connection.
+- Fix slow reconnects after a receiver restart on a weak link. With 30% packet loss and 40 hop channels, control comes back 0.3 s earlier on average at 200 Hz and 2.6 s earlier at 50 Hz. A handshake that makes progress now keeps the receiver on its new connection, and the receiver answers in every other slot at once.
+- Fix control that stayed away for up to 6 s after a signal loss of about 1 to 2.5 s at fast packet rates.
+- Fix switch positions that could show up in the neighbouring channel after a signal loss in Wide switch mode.
+- Fix control that could stay away for up to 9 s at the edge of range, about once in 1 to 8 hours of flight there, depending on the packet rate. A damaged packet could match a later packet count by chance, and the receiver then refused the good ones as too old.
+- Fix control that could stay away for minutes in a deep fade, when only about one packet in ten arrives intact. After 16 damaged packets in a row, the receiver waited for three good ones in a row. Now it takes the next good one, and so does the transmitter with telemetry.
+- Fix reconnects that could take over a minute in a deep fade. With new keys the receiver needs three good packets, and every damaged one in between made it start over.
+- Fix receiver restarts that took too long on a very weak link and at slow packet rates. Parts of a handshake now keep the receiver on its new connection too, not only whole messages. With half of the packets lost, control comes back 1.5 s earlier on average at 50 Hz, and in a deep fade 1.7 s earlier at 200 Hz.
+- Fix control that could stay away for good after the handset had sent nothing to the transmitter module for 1 to 2 s. The module went on counting packets but stopped changing channels, and the receiver did not notice. The module now stays in step with the receiver. The same could happen when the pilot undid a packet rate change that the receiver had missed. ExpressLRS has both bugs.
 
 ## v0.11.0 (2026-12-23)
 

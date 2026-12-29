@@ -42,11 +42,40 @@ static uint8_t murmur_revisit_nonce_offset = 0, murmur_nearby_step = 0;
 static uint8_t murmur_search_step = 0;
 static uint8_t murmur_candidate_nonce_offset = 0;
 static uint32_t murmur_acquire_clock_epoch = 0;
-static uint8_t  murmur_lock_fail_count = 0;
+static uint8_t  murmur_lock_fail_count = 0; // packets in a row that did not fit
+static bool     murmur_count_kept = false; // no lock, but only because of failing packets: our count may still be right
+static bool     murmur_in_step = false; // packets have fitted since the last disconnect, rate change or SYNC that moved our count
+static volatile bool murmur_out_of_step = false; // then they fitted only whole epochs away
 #define MURMUR_ACQUIRE_THRESHOLD 3
 #define MURMUR_DECRYPT_ATTEMPTS_PER_PACKET 2
 #define MURMUR_LOCK_FAIL_MAX 16
 #define MURMUR_MAX_EPOCH 0xFFFFFFU
+
+// A packet that did not fit our count of the other end. Without a link the two counts drift apart:
+// the RX's telemetry count stands still, the handset restarts, or the TX sends at a faster packet
+// rate than the one the RX is on. From then on both count the same slots again and the distance stays
+// the same. MurmurPoll() looks for it, because telemetry comes only a few times a second and RC at
+// 25Hz not much more often, too rarely for a search with two tries per packet.
+struct MurmurUnmatched {
+    uint8_t payload[OTA8_CRC_CALC_LEN - 1];
+    uint8_t payload_len, header, nonce, mac_bits;
+    uint16_t mac;
+    uint32_t expected, epoch;
+    volatile bool waiting, dropped; // only loop() frees a place, it may be working on the packet
+};
+static MurmurUnmatched murmur_unmatched[2]; // with Gemini each radio receives its own copy
+static uint8_t murmur_unmatched_next = 0;
+static uint32_t murmur_found_counter = 0;
+static int32_t murmur_found_shift = 0; // in epochs, of the last one found
+static uint32_t murmur_count_shift = 0; // in packets, where the next ones are tried
+static uint8_t murmur_shift_tries = 0;
+static bool murmur_counting = false; // not between a disconnect or rate change and the next slot
+// The count fits again or starts anew, so what we stored and found for the old one no longer holds.
+static void ICACHE_RAM_ATTR MurmurForgetUnmatched()
+{
+    murmur_unmatched[0].dropped = murmur_unmatched[1].dropped = true;
+    murmur_found_shift = murmur_shift_tries = 0;
+}
 
 #if defined(MURMUR_LINK_DIAGNOSTICS)
 static MurmurDiagnostics murmur_diagnostics = {};
@@ -118,7 +147,7 @@ void MurmurInstallSessionKeys(const uint8_t up[16], const uint8_t down[16])
     murmur_nonce_epoch = 0;
     murmur_prev_nonce = OtaNonce;
     // Both directions acquire independently: peers install at different slots.
-    murmur_epoch_locked = false;
+    murmur_epoch_locked = murmur_count_kept = murmur_in_step = murmur_out_of_step = false;
     murmur_acquire_count = 0;
     murmur_acquire_epoch = 0;
     murmur_acquire_scan_pos = 0;
@@ -128,6 +157,7 @@ void MurmurInstallSessionKeys(const uint8_t up[16], const uint8_t down[16])
     murmur_candidate_nonce_offset = 0;
     murmur_acquire_clock_epoch = 0;
     murmur_lock_fail_count = 0;
+    MurmurForgetUnmatched();
     murmur_replay_init(&murmur_replay_state);
     murmur_replay_init(&murmur_acquire_replay);
 #if defined(TARGET_RX)
@@ -158,9 +188,48 @@ void MurmurGetEncKey(uint8_t out[16])
     memcpy(out, murmur_build_key, 16);
 }
 
-void MurmurPoll(uint32_t now)
+// A few tries per loop() pass, up to 1024 epochs ahead of our count, which is as far as a TX at 1000Hz
+// gets in four minutes.
+static void MurmurFindCount()
 {
-    if (murmur_link) murmur_link->poll(now);
+    for (MurmurUnmatched &packet : murmur_unmatched) {
+        uint8_t key[16];
+        {
+            MurmurLock lock;
+            if (packet.dropped) packet.waiting = false;
+            if (!packet.waiting) continue;
+            memcpy(key, murmur_receive_key, 16);
+        }
+        for (uint8_t i = 0; i < 4; ++i) {
+            const uint32_t counter = (packet.epoch << 8) | packet.nonce;
+            const bool found = murmur_decrypt_packet(key, counter, packet.header, murmur_is_tx,
+                                                     packet.payload, packet.payload_len, packet.mac, packet.mac_bits);
+            if (found) {
+                MurmurLock lock;
+                if (packet.dropped) break;
+                const int32_t shift = (int32_t)(packet.epoch - packet.expected);
+                // A damaged packet can match by chance. Try the next ones there only when two different
+                // packets agree (with Gemini both radios receive the same one).
+                if (shift == murmur_found_shift && counter != murmur_found_counter) {
+                    murmur_count_shift = (uint32_t)shift << 8;
+                    murmur_shift_tries = 8;
+                }
+                murmur_found_shift = shift;
+                murmur_found_counter = counter;
+            }
+            if (found || packet.epoch++ >= packet.expected + 1024) {
+                packet.waiting = false;
+                break;
+            }
+        }
+    }
+}
+
+MurmurLink::Heard MurmurPoll(uint32_t now)
+{
+    const MurmurLink::Heard heard = murmur_link ? murmur_link->poll(now) : MurmurLink::Nothing;
+    MurmurFindCount();
+    return heard;
 }
 
 bool ICACHE_RAM_ATTR MurmurSessionReady()
@@ -215,8 +284,10 @@ void MurmurResetCounter()
     ++murmur_send_epoch;
     murmur_send_prev = OtaNonce;
     murmur_prev_nonce = OtaNonce;
-    murmur_epoch_locked = false;
+    murmur_epoch_locked = murmur_count_kept = murmur_in_step = murmur_out_of_step = false;
     murmur_acquire_count = 0;
+    murmur_counting = false;
+    MurmurForgetUnmatched();
     // Keep cooperative search progress across repeated disconnect/SYNC resets.
     if (murmur_replay_state.initialized && murmur_acquire_scan_pos < (murmur_replay_state.highest >> 8))
         murmur_acquire_scan_pos = murmur_replay_state.highest >> 8;
@@ -243,6 +314,7 @@ void ICACHE_RAM_ATTR MurmurTrackNonce()
     if (!murmur_key_ready) return;
     if (OtaNonce < murmur_send_prev) ++murmur_send_epoch;
     murmur_send_prev = OtaNonce;
+    murmur_counting = true;
     (void)MurmurGetCounter();
     if (murmur_send_epoch >= 0xFFFF00U) {
         murmur_key_ready = false;
@@ -254,7 +326,17 @@ void MurmurSyncNonce()
 {
     MurmurLock lock;
     // SYNC may adjust the slot clock, never receive history or traffic keys.
+    if (murmur_prev_nonce != OtaNonce) murmur_count_kept = murmur_in_step = false;
+    murmur_out_of_step = false;
     murmur_prev_nonce = OtaNonce;
+}
+
+// Both ends count the same slots, and a slot slip is only one. So when the packets go on fitting whole epochs away,
+// the TX has stood still or started anew, and its hopping doesn't fit ours any more. What we hear are the few channels
+// that are the same by chance.
+bool MurmurOutOfStep()
+{
+    return murmur_out_of_step;
 }
 
 static void ICACHE_RAM_ATTR MurmurGeneratePacketCrc(OTA_Packet_s * const otaPktPtr)
@@ -402,6 +484,11 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
             (nonce < murmur_candidate_nonce_offset && expected_epoch > 0);
         epoch = murmur_acquire_epoch + (clock_epoch - murmur_acquire_clock_epoch);
     }
+    const uint32_t expected = (expected_epoch << 8) | nonce;
+    const bool try_shift = murmur_shift_tries;
+    const uint32_t first = (epoch << 8) | candidate_nonce;
+    // While others have to confirm a packet that fitted elsewhere, the second try is for our own count.
+    const bool try_expected = !murmur_epoch_locked && murmur_acquire_count && first != expected;
 #if defined(UNIT_TEST)
     murmur_test_decrypt_attempts = 0;
 #endif
@@ -409,7 +496,15 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
         if (attempt) {
             const uint8_t step = murmur_search_step++ & 7;
             candidate_nonce = nonce;
-            if (step == 0)
+            if (try_shift) {
+                --murmur_shift_tries;
+                epoch = (expected + murmur_count_shift) >> 8;
+                candidate_nonce = (uint8_t)(expected + murmur_count_shift);
+            } else if (try_expected)
+                epoch = expected_epoch;
+            else if (murmur_is_tx)
+                break; // MurmurPoll() searches
+            else if (step == 0)
                 epoch = expected_epoch + !(murmur_epoch_locked && murmur_candidate_nonce_offset);
             else if (step == 4) {
                 // Revisit nearby estimates in both directions instead of
@@ -454,8 +549,25 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
 #endif
         if (!murmur_decrypt_packet(murmur_receive_key, candidate, ad_header, direction,
                                   payload, payload_len, received_mac, mac_bits)) continue;
-        if (murmur_epoch_locked) {
-            if (!murmur_replay_check(&murmur_replay_state, candidate)) return false;
+        const bool kept = !murmur_epoch_locked && murmur_count_kept && candidate == expected;
+        const bool moved = murmur_in_step && candidate - expected + 1 > 1;
+        // On the TX a match at the second attempt is the third packet with this distance.
+        if (murmur_epoch_locked || (murmur_is_tx && attempt) || kept) {
+            murmur_replay_t replay = murmur_replay_state;
+            if (!murmur_replay_check(&replay, candidate)) return false;
+            // A damaged packet can match by chance. That must not move our count: the next packets would
+            // look like old ones, for up to 1280 of them. So a second packet has to match there, too
+            // (with Gemini both radios receive the same one).
+            if (attempt && !kept && (!try_shift || candidate == murmur_found_counter)) {
+                murmur_found_counter = candidate;
+                murmur_count_shift = candidate - expected;
+                murmur_shift_tries = 8;
+                return false;
+            }
+            murmur_replay_state = replay;
+            murmur_epoch_locked = murmur_in_step = true;
+            murmur_out_of_step |= moved;
+            MurmurForgetUnmatched();
             murmur_nonce_epoch = epoch;
             murmur_prev_nonce = candidate_nonce;
             murmur_candidate_nonce_offset = (uint8_t)(nonce - candidate_nonce);
@@ -463,8 +575,9 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
             if (murmur_link) murmur_link->authenticated();
             return true;
         }
-        if (!murmur_acquire_count ||
-            (epoch != murmur_acquire_epoch && epoch != murmur_acquire_epoch + 1)) {
+        // Only packets with the same distance to our slot count confirm each other. One slot more or less is
+        // our own slot clock falling into step.
+        if (!murmur_acquire_count || candidate - first + 1 > 2) {
             murmur_acquire_count = 0;
             murmur_acquire_replay = murmur_replay_state;
         }
@@ -473,18 +586,40 @@ static bool ICACHE_RAM_ATTR MurmurValidatePacketCrcImpl(OTA_Packet_s * const ota
         murmur_candidate_nonce_offset = (uint8_t)(nonce - candidate_nonce);
         murmur_acquire_clock_epoch = expected_epoch -
             (nonce < murmur_candidate_nonce_offset && expected_epoch > 0);
+        murmur_lock_fail_count = 0;
         if (++murmur_acquire_count < MURMUR_ACQUIRE_THRESHOLD) return false;
         murmur_nonce_epoch = epoch;
         murmur_prev_nonce = candidate_nonce;
         murmur_epoch_locked = true;
-        murmur_lock_fail_count = 0;
+        murmur_out_of_step |= moved;
+        MurmurForgetUnmatched();
         murmur_replay_state = murmur_acquire_replay;
         if (murmur_link) murmur_link->authenticated();
         return true;
     }
-    murmur_acquire_count = 0;
-    if (murmur_epoch_locked && ++murmur_lock_fail_count >= MURMUR_LOCK_FAIL_MAX) {
+    if (murmur_counting && (murmur_is_tx || !murmur_epoch_locked)) {
+        MurmurUnmatched &packet = murmur_unmatched[murmur_unmatched_next ^= 1];
+        if (!packet.waiting) {
+            memcpy(packet.payload, payload, payload_len);
+            packet.payload_len = payload_len;
+            packet.header = ad_header;
+            packet.nonce = nonce;
+            packet.mac_bits = mac_bits;
+            packet.mac = received_mac;
+            packet.expected = packet.epoch = expected_epoch;
+            // Only telemetry can be far behind our count, the RX adds the slots that it has missed.
+            if (murmur_is_tx) packet.epoch = murmur_replay_state.initialized ? (murmur_replay_state.highest + 256 - nonce) >> 8 : 0;
+            packet.dropped = false;
+            packet.waiting = true;
+        }
+    }
+    if ((murmur_epoch_locked || murmur_acquire_count) && ++murmur_lock_fail_count >= MURMUR_LOCK_FAIL_MAX) {
+        // In a deep fade that takes no more than damaged packets, and three good ones in a row are rare there.
+        // So we search from now on, but still take every packet that fits our count. For the same reason a
+        // single damaged packet doesn't end the search around one that fitted.
+        if (murmur_epoch_locked) murmur_count_kept = true;
         murmur_epoch_locked = false;
+        murmur_acquire_count = 0;
         murmur_lock_fail_count = 0;
     }
     return false;
@@ -918,7 +1053,12 @@ bool ICACHE_RAM_ATTR UnpackChannelDataHybridWide(OTA_Packet_s const * const otaP
 
     // The round-robin switch, 6-7 bits with the switch index implied by the nonce
     const uint8_t switchByte = ota4->rc.switches;
-    uint8_t switchIndex = HybridWideNonceToSwitchIndex(OtaNonce);
+    uint8_t nonce = OtaNonce;
+#if defined(MURMUR_ENCRYPT)
+    // Go by the slot the packet was sent in. After a signal loss it can be the one before ours.
+    nonce -= murmur_candidate_nonce_offset;
+#endif
+    uint8_t switchIndex = HybridWideNonceToSwitchIndex(nonce);
     bool stubbornAck = (switchByte & 0b01000000) >> 6;
     if (switchIndex == 7)
     {

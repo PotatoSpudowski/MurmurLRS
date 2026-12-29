@@ -79,9 +79,22 @@ cd src
 MURMUR_BINDING_PHRASE=ci-only-not-a-secret ../venv/bin/pio test -e native_murmur
 ```
 
-This runs 105 tests. Add `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` to
-include the diagnostic regression for 106 tests. The phrase above is only a public
+This runs 121 tests. Add `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` to
+include the diagnostic regression for 122 tests. The phrase above is only a public
 test fixture.
+
+### Link simulator
+
+`sim/` runs the transmitter and receiver code against each other on a PC, with loss,
+restarts, stalls, rate changes and noise, and compares the working tree with `master`
+(see `sim/README.md`):
+
+```bash
+cd sim
+make reconnects   # random reconnects of the key handshake, about 3 minutes on 4 cores
+make bench        # every packet rate and antenna setup, about 5 minutes
+python3 -I stress.py --builds tree=build,master=build/baseline --baseline master
+```
 
 ## Syncing with upstream ExpressLRS
 

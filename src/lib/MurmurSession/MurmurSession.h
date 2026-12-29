@@ -119,6 +119,9 @@ public:
                  uint8_t out[MurmurSession::MessageSize]);
     // The session used the message receive() returned last: its slot may be reused.
     void used();
+    // The last frame was a fragment, and another one of its message is here too. Noise that passed
+    // the CRC seldom does that.
+    bool fits() const { return fits_; }
 private:
     // Per fragment: the copy in use, one other copy, and a balance between them.
     struct Slot {
@@ -133,7 +136,7 @@ private:
     Slot slots_[2]; // two messages assembled at once
     uint8_t last_ = 2; // the slot receive() delivered last (2: none)
     uint8_t sendId_, cursor_, count_, pass_;
-    bool haveOutgoing_, sending_;
+    bool haveOutgoing_, sending_, fits_ = false;
 };
 
 // RFC 5869 extract/expand, fixed to SHA-256 and one output block (32 bytes).

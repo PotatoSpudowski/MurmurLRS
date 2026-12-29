@@ -223,7 +223,7 @@ void MurmurGetEncKey(uint8_t out[16]);
 void MurmurResetCounter();
 void MurmurSyncNonce();
 void MurmurTrackNonce();
-void MurmurPoll(uint32_t now);
+MurmurLink::Heard MurmurPoll(uint32_t now);
 #if defined(MURMUR_LINK_DIAGNOSTICS)
 struct MurmurDiagnostics {
     uint32_t accepted, rejected, maxValidationUs, installs, resets;
@@ -239,6 +239,7 @@ bool MurmurSessionReady();
 bool MurmurSessionChanged();
 bool MurmurHasAuthenticatedData();
 bool MurmurNonceAligned();
+bool MurmurOutOfStep();
 bool MurmurPrepareSessionPacket(OTA_Packet_s *packet);
 // Gemini telemetry: one encrypted packet on both radios. Two different packets
 // per slot need two counters, which pushes the RX ahead faster than the TX follows.

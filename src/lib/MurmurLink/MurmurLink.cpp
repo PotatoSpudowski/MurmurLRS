@@ -98,7 +98,7 @@ void ICACHE_RAM_ATTR MurmurLink::requestRestart()
     ready_ = false;
 }
 
-void MurmurLink::poll(uint32_t now)
+MurmurLink::Heard MurmurLink::poll(uint32_t now)
 {
     bool restart, ready, probing, lost, stray;
     uint8_t idle;
@@ -189,7 +189,7 @@ void MurmurLink::poll(uint32_t now)
     uint8_t frame[6], message[MurmurSession::MessageSize];
     {
         MurmurLock lock;
-        if (!count_) return;
+        if (!count_) return Nothing;
         memcpy(frame, incoming_[head_], 6);
         head_ = (head_ + 1) % 8;
         --count_;
@@ -204,7 +204,7 @@ void MurmurLink::poll(uint32_t now)
                 lateReply_ = 0;
         }
     }
-    if (!assembler_.receive(frame, 6, message)) return;
+    if (!assembler_.receive(frame, 6, message)) return assembler_.fits() ? Fragment : Nothing;
     lateReply_ = 0;
     // A REPLY after authenticated downlink cancelled the probe is stale: the RX kept its keys.
     // A REPLY without authenticated downlink for a second: the RX may have rebooted
@@ -224,7 +224,7 @@ void MurmurLink::poll(uint32_t now)
             MurmurLock lock;
             if (!goodData_) stray_ = true;
         }
-        return;
+        return Fragment;
     }
     const uint8_t result = session_.receiveFramed(message, out);
     if (result != MurmurSession::Ignored) {
@@ -252,6 +252,7 @@ void MurmurLink::poll(uint32_t now)
             lastStart_ = now - (10000 - kConfirmWindow);
     }
     apply(result, out, now);
+    return result != MurmurSession::Ignored ? Message : Fragment;
 }
 
 // X25519 work in bounded slices: the rest of the loop (serial output, failsafe,
