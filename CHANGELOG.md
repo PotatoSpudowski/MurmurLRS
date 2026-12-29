@@ -8,6 +8,7 @@ All notable changes to MurmurLRS are documented here.
 
 - Fix a second receiver that took control away from the first one. When another aircraft with the same binding phrase was switched on near the transmitter, the link moved to it within seconds, and the aircraft in the air lost control for good. Now every receiver with the phrase gets the sticks, as in ExpressLRS, and one of them at a time sends telemetry. Switch on only the aircraft that you fly, or give them different Model Match numbers: they all react to the sticks and to the arm switch.
 - Fix two receivers that blocked each other's handshake for good when the transmitter heard both equally well.
+- Keep the configured power while more than one receiver is on. Dynamic power followed the receiver nearest to the transmitter, and an aircraft farther away could lose control for good. ExpressLRS has this, too.
 - Fix a receiver that never got control again after a transmitter restart when it was not the one selected in a team race.
 - Shorten receiver restarts at fast packet rates. Control comes back 0.2 to 0.3 s earlier on average at 200 Hz and 0.4 to 0.8 s earlier at 333 Hz.
 - Fix handshake states in which the transmitter could wait without limit for a receiver that was already in another key exchange. It now starts a new handshake.
@@ -25,7 +26,7 @@ All notable changes to MurmurLRS are documented here.
 - Fix reconnects that could take over a minute in a deep fade. With new keys the receiver needs three good packets, and every damaged one in between made it start over.
 - Fix receiver restarts that took too long on a very weak link and at slow packet rates. Parts of a handshake now keep the receiver on its new connection too, not only whole messages. With half of the packets lost, control comes back 1.5 s earlier on average at 50 Hz, and in a deep fade 1.7 s earlier at 200 Hz.
 - Fix control that could stay away for good after the handset had sent nothing to the transmitter module for 1 to 2 s. The module went on counting packets but stopped changing channels, and the receiver did not notice. The module now stays in step with the receiver. The same could happen when the pilot undid a packet rate change that the receiver had missed. ExpressLRS has both bugs.
-- Shorten the search of a receiver that restarted while the signal was gone. It looks at the packet rate that worked last again and again, instead of once in each round through all rates. At 200 Hz Full, control comes back about 3 s after the signal instead of 12 s. Finding a transmitter on another rate takes 1 to 2 s longer.
+- Shorten the search of a receiver that restarted while the signal was gone. It looks at the packet rate that worked last again and again, instead of once in each round through all rates. At 200 Hz Full, control comes back about 3 s after the signal instead of 12 s. Finding a transmitter that is on another rate takes 1 to 3 s longer on average.
 
 ## v0.11.0 (2026-12-23)
 
