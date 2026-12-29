@@ -1134,7 +1134,7 @@ void test_rests_are_short_when_slots_are_rare() {
         }
         TEST_ASSERT_UINT_WITHIN(600,60 * 416 / 8,rests[0]);
         TEST_ASSERT_UINT_WITHIN(800,60 * 416 / 4,rests[1]);
-        if (many) TEST_ASSERT_GREATER_OR_EQUAL(8,longest); else TEST_ASSERT_LESS_OR_EQUAL(10,longest);
+        TEST_ASSERT_EQUAL(many ? 8 : 1,longest); // never two in a row
     }
     Table t; t.pass(0,1);
     unsigned goesOn = 0;
@@ -1142,7 +1142,7 @@ void test_rests_are_short_when_slots_are_rare() {
     TEST_ASSERT_GREATER_THAN(120,goesOn);
     unsigned rests = 0; // of RXs that know of another one: one in four from the start
     for (unsigned n = 0; n < 40; ++n) {
-        Air air(2); air.until(6); air.wait(2 + n * .1);
+        Air air(2); air.wait(n * .1); air.on(1); air.until(6); air.wait(2); // rests that differ
         air.off(0); air.wait(2);
         MurmurLink &link = *air.e[1].link;
         link.sync(); air.step(); // the TX is there, but its packets don't fit
