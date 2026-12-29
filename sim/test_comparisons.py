@@ -24,6 +24,13 @@ class ComparisonTests(unittest.TestCase):
             worse = stress.compare(groups, {"tree": []}, ["tree"], None)
             self.assertEqual(bool(worse), total > 1)
 
+    def test_unexplained_gap_fails_in_long_flights(self):
+        clean = dict(channel_errors=0, end_connected=True, events=[], gaps=[], rx_failsafes=0)
+        for family, fails in (("damage", True), ("busy", True), ("hours", True), ("noise", False)):
+            case = stress.case(family, "test", "example", [])
+            groups = stress.summarize([case], [{"stock": clean, "tree": dict(clean, gaps=[[20, 21.5]])}], ["tree"])
+            self.assertEqual(bool(stress.compare(groups, {"tree": []}, ["tree"], None)), fails)
+
     def test_soak_keeps_unrelated_errors_in_noisy_episodes(self):
         clean = dict(channel_errors=0, end_connected=True, events=[], gaps=[])
         for direction, probability, total, direct in (

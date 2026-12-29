@@ -99,12 +99,17 @@ def compare(name, rows, control=True, recovery=False, slack=0.3):
                          f"(baseline {mean(both, 'before', 'recovery_s'):.1f} s)")
 
 
+def wrong_frames(run):
+    """RC frames with wrong values, except those from a damaged packet that passed the check by chance."""
+    return run["channel_errors"] - run.get("junk_channel_errors", 0)
+
+
 def keep(results):
     for r in results if isinstance(results, list) else [results]:
         before, after = r["before"], r["after"]
-        if after["channel_errors"] > before["channel_errors"]:
+        if wrong_frames(after) > wrong_frames(before):
             label = " ".join(str(after[k]) for k in ("preset", "tx_family", "rx_family", "setup", "scenario", "seed"))
-            WORSE.append(f"{label}: {after['channel_errors']} RC frames with wrong values (baseline {before['channel_errors']})")
+            WORSE.append(f"{label}: {wrong_frames(after)} RC frames with wrong values (baseline {wrong_frames(before)})")
         for fw, row in r.items():
             RAW.append(dict(row, firmware=fw))
     return results
@@ -162,8 +167,8 @@ def benchmark():
            "Distance follows a 10-minute out-and-back path to 1.3 times the uplink's 50% point.",
            "Free-space path loss plus 25 dB environment loss, 4 dB shadowing shared by both directions",
            "(2 s correlation), 3 dB slow fading per antenna or frequency (0.5 s correlation), 2 dB",
-           "per-packet fading, 2 dBi antennas. Powers: see assumptions. Gemini Xband carries the",
-           "second copy at 2.4 GHz with its higher path loss.",
+           "per-packet fading, 2 dBi antennas. Lost and damaged packets as measured, see sim/README.md.",
+           "Powers: see assumptions. Gemini Xband carries the second copy at 2.4 GHz with its higher path loss.",
            f"Mean over {len(SEEDS)} seeds. \"Control lost at\" is the first gap over 500 ms on the way out.", "",
            "| Setup | Antennas | Control lost at: stock | before | after | Without control: stock | before | after |",
            "| --- | --- | --- | --- | --- | --- | --- | --- |"]
@@ -362,8 +367,9 @@ def main():
     md = benchmark()
     mm = modes()
     pp = pairs()
-    errors = sum(r["channel_errors"] for r in RAW)
-    note = f"Integrity check: {errors} decoded RC frames differed from what the TX sent, across {len(RAW)} runs."
+    errors, chance = sum(map(wrong_frames, RAW)), sum(r["junk_channel_errors"] for r in RAW)
+    note = (f"Integrity check: {errors} decoded RC frames differed from what the TX sent, across {len(RAW)} runs. "
+            f"Another {chance} came from damaged packets that passed the check by chance.")
     (OUT / "benchmark.md").write_text("\n".join(md + [f"- {note}", ""]))
     (OUT / "modes.md").write_text("\n".join(mm + [note, ""]))
     (OUT / "pairs.md").write_text("\n".join(pp + [note, ""]))

@@ -19,7 +19,9 @@
 #include <fcntl.h>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -82,12 +84,13 @@ struct Fault {
     std::string type;
     int dir = 2;               // up, dn, both
     int end = 1;               // tx, rx
-    double at = 0, len = 0, p = 1, good = 1, bad = 0.5, db = 6, every = 0;
+    double at = 0, len = 0, p = 1, good = 1, bad = 0.5, db = 6, every = 0, lost = 0;
     int value = 0;
-    bool cpu = false, crc = true;
+    bool cpu = false, crc = true, sync = true;
     std::map<std::string, std::string> extra; // keys only a plugin knows
     // runtime
     std::mt19937_64 rng;
+    std::set<int> channels; // busy: where the other network is
     bool bad_state = false, done = false, done2 = false, logged = false;
     double next_toggle = 0, next_fire = 0, bad_start = 0;
 };
@@ -113,15 +116,55 @@ Fault parse_fault(const std::string &spec, unsigned seed, int index)
         else if (k == "good") f.good = atof(v.c_str());
         else if (k == "bad") f.bad = atof(v.c_str());
         else if (k == "db") f.db = atof(v.c_str());
+        else if (k == "lost") f.lost = atof(v.c_str());
         else if (k == "every") f.every = atof(v.c_str());
         else if (k == "value") f.value = atoi(v.c_str());
         else if (k == "kind") f.cpu = v == "cpu";
         else if (k == "crc") f.crc = atoi(v.c_str()) != 0;
+        else if (k == "sync") f.sync = atoi(v.c_str()) != 0;
         else f.extra[k] = v;
     }
     f.rng.seed((uint64_t)seed * 2654435761ULL + (uint64_t)index * 40503ULL + 1);
     f.next_fire = f.at;
     return f;
+}
+
+// Flips bits as ELRS counted them in five hours at -108 dBm, 2.4 GHz 500Hz: packets with 0, 1, 2, ... of their 50
+// data bits wrong (0: only the checksum). https://www.expresslrs.org/software/testing/crc-testing/
+void flip_bits(uint8_t *packet, int len, std::mt19937_64 &rng)
+{
+    static const std::vector<double> counted = {
+        55438, 68262, 81015, 37478, 32451, 18546, 20082, 12698, 12433, 9803, 8900, 7462, 6105, 4721, 3858, 3170, 2674, 2159,
+        1981, 1746, 1704, 1449, 1332, 1076, 833, 565, 454, 353, 288, 210, 168, 92, 39, 25, 5, 2};
+    std::uniform_real_distribution<double> uni(0, 1);
+    const int wrong = std::discrete_distribution<int>(counted.begin(), counted.end())(rng);
+    std::vector<int> data, checksum; // bit numbers. 8 bytes: the checksum is in the first and the last byte
+    for (int bit = 0; bit < len * 8; ++bit)
+        ((len == 8 ? (bit >= 2 && bit < 8) || bit >= 56 : bit >= 88) ? checksum : data).push_back(bit);
+    auto flip = [&](int bit) { packet[bit / 8] ^= 1 << (bit % 8); };
+    if (!wrong) { flip(checksum[rng() % checksum.size()]); return; }
+    std::shuffle(data.begin(), data.end(), rng);
+    // The same share of the bits in a longer packet
+    const int n = std::max(1, (int)lround(wrong * data.size() / 50.0));
+    for (int i = 0; i < n; ++i) flip(data[i]);
+    for (int bit : checksum) if (uni(rng) < wrong / 50.0) flip(bit);
+}
+
+// Hop channels under another network on part of the band. The firmware's hop order is random, so these are random ones,
+// but never both of a Gemini packet, which are half a band apart. A receiver without a link waits on channel 0.
+std::set<int> busy_channels(int count, bool sync, int channels, std::mt19937_64 &rng)
+{
+    std::vector<int> order(channels - 1);
+    std::iota(order.begin(), order.end(), 1);
+    std::shuffle(order.begin(), order.end(), rng);
+    if (sync) order.insert(order.begin(), 0);
+    const int half = channels / 2;
+    std::set<int> busy;
+    for (int c : order) {
+        const bool pair = busy.count((c + half) % channels) || busy.count((c + channels - half) % channels);
+        if ((int)busy.size() < count && !pair) busy.insert(c);
+    }
+    return busy;
 }
 
 struct Endpoint {
@@ -182,10 +225,18 @@ const SimRate *find_rate(const char *family, const char *rate)
 
 double fspl(double km, double mhz) { return 20 * log10(std::max(km, 0.001)) + 20 * log10(mhz) + 32.44; }
 
+// Share of the packets that a radio hears at this margin over the rate's sensitivity, and share of those without wrong
+// bits. Set to measured values: 1% are lost at the sensitivity (SX1280 data sheet), 3 dB below it 82.5% are heard and
+// 77% are good (ELRS, five hours at -108 dBm, see flip_bits). README.md has the table and the sources.
+double heard_share(double margin) { return 1 / (1 + exp(-1.116 * (margin + 4.39))); }
+double good_share(double margin) { return 1 / (1 + exp(-1.116 * (margin + 5.36))); }
+constexpr double kHalfLostDb = -4; // margin where half of the packets arrive without wrong bits
+
 struct Result {
     std::string firmware;
     uint32_t rc_frames = 0, expected = 0, gaps_over_500 = 0, failsafes = 0, key_drops = 0, sessions = 0;
     uint32_t channel_errors = 0, junk_channel_errors = 0;
+    uint32_t damaged = 0, damaged_accepted = 0; // uplink packets with wrong bits, RC frames decoded from them
     double longest_gap_ms = 0, no_control_s = 0, recovery_s = -1, loss_km = -1, first_rc_s = -1;
     double up_ok = 0, down_ok = 0, tlm_accepted = 0;
     std::vector<std::pair<double, double>> gaps; // control gaps over 500 ms: last frame, next frame (-1: none)
@@ -203,7 +254,7 @@ struct Result {
 class Sim {
 public:
     Sim(const Options &o, const Preset &p, const Setup &su, bool murmur)
-        : o_(o), p_(p), su_(su), murmur_(murmur), rng_(o.seed)
+        : o_(o), p_(p), su_(su), murmur_(murmur), rng_(o.seed), damage_rng_(o.seed + 0x5eedULL), fade_rng_(o.seed + 0xfadeULL)
     {
         up_ = find_rate(p.tx_family, p.rate);
         rx_rate_ = find_rate(p.rx_family, p.rate);
@@ -260,8 +311,10 @@ public:
         bool need_noise = false, need_pilot = false;
         for (size_t i = 0; i < o.faults.size(); ++i) {
             faults_.push_back(parse_fault(o.faults[i], o.fault_seed >= 0 ? (unsigned)o.fault_seed : o.seed, (int)i));
-            need_noise |= faults_.back().type == "junk";
-            need_pilot |= faults_.back().type == "pilot2";
+            Fault &f = faults_.back();
+            if (f.type == "busy") f.channels = busy_channels(f.value, f.sync, tx_cfg_.fhss_channels, f.rng);
+            need_noise |= f.type == "junk";
+            need_pilot |= f.type == "pilot2";
         }
 #ifdef SIM_PLUGIN
         need_noise = true;
@@ -299,12 +352,12 @@ public:
     // Uplink budget at which half the packets arrive, in km of free space plus env loss.
     double uplink_limit_km() const
     {
-        const double budget = tx_dbm_ + 2 * o_.gain - rx_rate_->sensitivity_dbm - o_.env_loss;
+        const double budget = tx_dbm_ + 2 * o_.gain - rx_rate_->sensitivity_dbm - kHalfLostDb - o_.env_loss;
         return pow(10, (budget - 20 * log10(p_.mhz) - 32.44) / 20);
     }
     double downlink_limit_km() const
     {
-        const double budget = rx_dbm_ + 2 * o_.gain - up_->sensitivity_dbm - o_.env_loss;
+        const double budget = rx_dbm_ + 2 * o_.gain - up_->sensitivity_dbm - kHalfLostDb - o_.env_loss;
         return pow(10, (budget - 20 * log10(p_.mhz) - 32.44) / 20);
     }
 
@@ -324,7 +377,7 @@ public:
         const bool geometry = sc == "range";
         const double max_km = o_.max_km > 0 ? o_.max_km : 1.3 * uplink_limit_km();
         const uint64_t duration_us = (uint64_t)(duration * 1e6);
-        std::normal_distribution<double> norm(0, 1);
+        std::normal_distribution<double> norm(0, 1), slow(0, 1);
         std::uniform_real_distribution<double> uni(0, 1);
         double shadow = 0, next_shadow = 0, next_branch = 0;
         uint32_t last_frames = 0, last_rc_ms = 0, up_sent = 0, up_got = 0, dn_sent = 0, dn_got = 0;
@@ -361,14 +414,14 @@ public:
             const FaultEffects fx = apply_faults(t, interval, ms_tx, ms_rx, ts, rs);
             if (geometry && t >= next_shadow) {
                 const double a = exp(-0.1 / o_.shadow_tau);
-                shadow = a * shadow + sqrt(1 - a * a) * o_.shadow_db * norm(rng_);
+                shadow = a * shadow + sqrt(1 - a * a) * o_.shadow_db * slow(fade_rng_);
                 next_shadow += 0.1;
             }
             const double km = geometry ? std::max(0.05, max_km * sin(M_PI * t / duration)) : 0.1;
             if (geometry && t >= next_branch) {
                 // Per-antenna / per-frequency slow fading (polarisation, pattern, multipath).
                 const double a = exp(-0.1 / 0.5);
-                for (double &b : branch) b = a * b + sqrt(1 - a * a) * 3.0 * norm(rng_);
+                for (double &b : branch) b = a * b + sqrt(1 - a * a) * 3.0 * slow(fade_rng_);
                 next_branch += 0.1;
             }
             const double path_a = fspl(km, p_.mhz) + o_.env_loss - shadow;
@@ -407,19 +460,23 @@ public:
             // One RF trial per receiving radio. Branch k of a direction uses slow-fade
             // branch[k] (uplink) or branch[2 + k] (downlink); Gemini branch 1 is the
             // second frequency. Delivery also needs the radio on the sender's channel.
-            auto trial = [&](bool uplink, int k) {
+            auto trial = [&](bool uplink, int k, int channel, bool &damaged) {
                 const bool second = su_.gemini && k == 1;
                 const double m = uplink ? (second ? m_up_b : m_up) : (second ? m_dn_b : m_dn);
                 if (fx.lost[uplink ? 0 : 1]) return false;
                 if (fx.loss_p[uplink ? 0 : 1] > 0 && uni(rng_) < fx.loss_p[uplink ? 0 : 1]) return false;
+                for (const Fault *f : fx.busy)
+                    if (f->dir != (uplink ? 1 : 0) && f->channels.count(channel) && uni(rng_) < f->p) return false;
                 if (sc == "downlink-loss") return uni(rng_) >= (uplink ? o_.ul_loss : o_.dl_loss);
                 if (window && (sc == "full-blackout" || (!uplink && sc == "blackout"))) return false;
                 const double fade = geometry ? branch[(uplink ? 0 : 2) + k] + o_.fast_db * norm(rng_) : 0;
-                return uni(rng_) < 1 / (1 + exp(-(m + fade)));
+                const double heard = heard_share(m + fade), luck = uni(rng_);
+                damaged = luck >= heard * good_share(m + fade);
+                return luck < heard;
             };
             // RC frames are delivered synchronously by receive(). Only this slot's
-            // uplink can account for a wrong frame decoded from injected junk.
-            bool junk_uplink = false;
+            // uplink can account for a wrong frame decoded from injected junk or a damaged packet.
+            bool junk_uplink = false, damaged_uplink = false, intact_uplink = false;
             auto exchange = [&](bool uplink, const uint8_t *a, const uint8_t *b, int len, const Endpoint &to,
                                 const Endpoint &from, uint32_t &sent, uint32_t &got) {
                 const int branches = uplink ? su_.rx_branches : su_.tx_branches;
@@ -429,10 +486,19 @@ public:
                     if (uplink && su_.rx_switch && k != rx_ant_) continue;
                     const bool second = su_.gemini && k == 1;
                     const int to_ch = second ? to.api->channel2() : to.api->channel();
-                    if (trial(uplink, k) && same_rate) {
-                        rf = true;
+                    bool damaged = false;
+                    if (trial(uplink, k, to_ch, damaged) && same_rate) {
+                        const double damage = fx.damage_p[uplink ? 0 : 1];
+                        damaged |= damage > 0 && uni(*fx.damage_rng) < damage;
+                        rf |= !damaged;
                         const bool on = to_ch == (second ? from.api->channel2() : from.api->channel());
                         if (on) pkt[k] = second ? b : a;
+                        if (on && damaged) {
+                            memcpy(damaged_[k], pkt[k], len);
+                            flip_bits(damaged_[k], len, *fx.damage_rng);
+                            pkt[k] = damaged_[k];
+                            res.damaged += uplink;
+                        }
                     }
                     // Second pilot on the same channel: the stronger packet is captured
                     // (3 dB), otherwise both are lost.
@@ -462,6 +528,10 @@ public:
                 if (pkt[0] && pkt[1] && !getenv("SIM_FIXED_ORDER") && uni(rng_) < 0.5) std::swap(pkt[0], pkt[1]); // which IRQ fires first
                 if (!pkt[0]) std::swap(pkt[0], pkt[1]);
                 junk_uplink = uplink && pkt[0] == junk_ && !pkt[1];
+                for (int k = 0; k < 2 && uplink; ++k) {
+                    damaged_uplink |= pkt[k] == damaged_[0] || pkt[k] == damaged_[1];
+                    intact_uplink |= pkt[k] == a || pkt[k] == b;
+                }
                 if (pkt[0]) to.api->receive(pkt[0], pkt[1], uplink ? ms_rx : ms_tx);
             };
             const bool rx_listens = !fx.cpu_stall[1], tx_listens = !fx.cpu_stall[0];
@@ -505,15 +575,23 @@ public:
                 const uint8_t size = ts.rate_enum == alt_enum_ ? alt_size_ : up_->packet_size;
                 // After a rate switch the aux channels refill at the new packing: skip 1 s.
                 if (ts.rate_enum != last_rate_) { last_rate_ = ts.rate_enum; rate_switch_s_ = t; }
+                // Some damaged packets pass the check by chance. On 8-byte packets a switch that one
+                // of them has set stays wrong until its next turn, several frames later.
+                for (int i = 0; i < 12; ++i)
+                    if (rs.channels[i] != last_channels_[i]) by_damage_[i] = damaged_uplink;
+                std::copy(rs.channels, rs.channels + 12, last_channels_);
+                res.damaged_accepted += damaged_uplink && !intact_uplink;
+                bool wrong = false, by_damage = true;
                 if (t - rate_switch_s_ >= 1.0)
                 for (int i = 0; i < 12; ++i)
                     if (std::abs((int)rs.channels[i] - (int)ch[i]) > (i < 4 || size == 13 ? 3 : 24)) {
-                        ++res.channel_errors;
-                        if (junk_uplink) ++res.junk_channel_errors;
+                        wrong = true;
+                        by_damage &= damaged_uplink || by_damage_[i];
                         if (getenv("SIM_TRACE_BAD"))
                             printf("t=%.3f bad CH%d got %u sent %u (rate %u)\n", t, i + 1, rs.channels[i], ch[i], ts.rate_enum);
-                        break;
                     }
+                res.channel_errors += wrong;
+                res.junk_channel_errors += wrong && (junk_uplink || by_damage);
                 res.rc_frames += rs.rc_frames > last_frames ? rs.rc_frames - last_frames : rs.rc_frames;
                 if (res.first_rc_s < 0) {
                     res.first_rc_s = t;
@@ -605,6 +683,9 @@ public:
         double loss_p[2] = {0, 0};            // extra random loss per direction
         bool cpu_stall[2] = {false, false};   // TX, RX: no slot timer, no radio
         bool loop_stall[2] = {false, false};  // TX, RX: main loop blocked
+        double damage_p[2] = {0, 0};          // per direction: packets that arrive with wrong bits
+        std::mt19937_64 *damage_rng = nullptr;
+        std::vector<const Fault *> busy;      // networks on part of the band
         double junk_p[2] = {0, 0};            // per direction: noise decoded instead of the packet
         bool junk_crc[2] = {false, false};    // noise with a valid outer checksum
         bool pilot2 = false;
@@ -621,6 +702,7 @@ public:
     FaultEffects apply_faults(double t, uint32_t interval, uint32_t ms_tx, uint32_t ms_rx, const EpStatus &ts, const EpStatus &rs)
     {
         FaultEffects fx;
+        fx.damage_rng = &damage_rng_;
         for (auto &f : faults_) {
             const bool active = t >= f.at && t < f.at + f.len;
             if (active && !f.logged && (f.type == "loss" || f.type == "stall" || f.type == "junk" || f.type == "pilot2")) {
@@ -632,6 +714,12 @@ public:
             auto dirs = [&](auto fn) { if (f.dir != 1) fn(0); if (f.dir != 0) fn(1); };
             if (f.type == "loss" && active) {
                 dirs([&](int d) { if (f.p >= 1) fx.lost[d] = true; else fx.loss_p[d] = std::max(fx.loss_p[d], f.p); });
+            } else if (f.type == "damage" && active) {
+                // p counts all packets, damage_p those that are heard. Not an event, so a control gap stays unexplained.
+                dirs([&](int d) { fx.loss_p[d] = std::max(fx.loss_p[d], f.lost); fx.damage_p[d] = f.p / (1 - std::min(f.lost, 0.99)); });
+                fx.damage_rng = &f.rng;
+            } else if (f.type == "busy" && active) {
+                fx.busy.push_back(&f); // Not an event either
             } else if (f.type == "burst" && active) {
                 // Gilbert-Elliott: good and bad periods with exponential lengths (means good/bad s).
                 if (t >= f.next_toggle) {
@@ -708,7 +796,7 @@ private:
     double mhz_b_;
     double branch[4] = {0, 0, 0, 0};
     int rx_ant_ = 0;
-    std::mt19937_64 rng_;
+    std::mt19937_64 rng_, damage_rng_, fade_rng_; // fading has its own, so that every build flies through the same
     const SimRate *up_, *rx_rate_;
     Endpoint tx_, rx_;
     double tx_dbm_, rx_dbm_;
@@ -722,7 +810,9 @@ private:
     Endpoint noise_, pilot_;
     int noise_len_ = 0;
     uint32_t pilot_interval_ = 0;
-    uint8_t junk_[16] = {};
+    uint8_t junk_[16] = {}, damaged_[2][16] = {};
+    uint32_t last_channels_[12] = {};
+    bool by_damage_[12] = {}; // the channel has its value from a damaged packet
 #ifdef SIM_PLUGIN
     Plugin plugin_;
 #endif
@@ -767,6 +857,9 @@ void usage()
          "  rate                            TX switches to --alt-rate at `at` (and back after len)\n"
          "  tlm,value=N                     TX telemetry ratio set to N (restored after len)\n"
          "  epoch,value=N                   counters fast-forwarded so they run out about N epochs later\n"
+         "  damage,dir=..,p=P[,lost=L]      a share P of the packets arrives with wrong bits, L is not heard (edge of range)\n"
+         "  busy,dir=..,p=P,value=N         Wi-Fi: a share P is lost on N hop channels, also where a receiver without\n"
+         "                                  a link waits, unless sync=0\n"
          "  junk,dir=..,p=P[,crc=0|1]       noise decoded instead of the packet; crc=1: valid outer checksum\n"
          "  pilot2,db=D                     second pilot's link nearby, D dB stronger than ours at our radios");
 }
@@ -877,11 +970,11 @@ int main(int argc, char **argv)
                    "\"rc_frames\":%u,\"expected_uplink\":%u,\"longest_gap_ms\":%.0f,\"gaps_over_500ms\":%u,"
                    "\"no_control_s\":%.2f,\"rx_failsafes\":%u,\"tx_key_drops\":%u,\"sessions\":%u,"
                    "\"recovery_s\":%.2f,\"loss_km\":%.2f,\"first_rc_s\":%.2f,\"uplink_ok_pct\":%.1f,"
-                   "\"downlink_ok_pct\":%.1f,\"tlm_accepted_pct\":%.1f,\"channel_errors\":%u,\"junk_channel_errors\":%u,"
+                   "\"downlink_ok_pct\":%.1f,\"tlm_accepted_pct\":%.1f,\"channel_errors\":%u,\"junk_channel_errors\":%u,\"damaged\":%u,\"damaged_accepted\":%u,"
                    "\"uplink_limit_km\":%.2f,\"downlink_limit_km\":%.2f,\"end_connected\":%s,\"gaps\":[%s],\"events\":[%s]}\n",
                    preset->name, preset->tx_family, preset->rx_family, setup->name, o.scenario.c_str(), r.firmware.c_str(), o.tlm, o.seed, r.rc_frames, r.expected,
                    r.longest_gap_ms, r.gaps_over_500, r.no_control_s, r.failsafes, r.key_drops, r.sessions,
-                   r.recovery_s, r.loss_km, r.first_rc_s, r.up_ok, r.down_ok, r.tlm_accepted, r.channel_errors, r.junk_channel_errors,
+                   r.recovery_s, r.loss_km, r.first_rc_s, r.up_ok, r.down_ok, r.tlm_accepted, r.channel_errors, r.junk_channel_errors, r.damaged, r.damaged_accepted,
                    sim.uplink_limit_km(), sim.downlink_limit_km(), r.end_connected ? "true" : "false", gap_list(r).c_str(), event_list(r).c_str());
         } else {
             printf("%s | %s | %s | %s\n", preset->description, setup->description, o.scenario.c_str(),
