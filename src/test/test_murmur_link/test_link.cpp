@@ -604,11 +604,13 @@ struct Air {
         double weak = 0; // part of its packets that the TX doesn't hear
         unsigned gap = 0, longest = 0; // slots in a row without RC
         unsigned installs = 0, sent = 0, telemetry = 0; // slots that it has used, packets with its telemetry that came in
+        uint32_t count = 0; // of the TX's latest packet, as it came with the last key
         uint32_t came[8] = {}; unsigned oldest = 0; // the last packet with each switch, slots that one of them has waited for the next
     };
     static End *at; // whose link is polled
-    static void install(const uint8_t *u, const uint8_t *d, uint32_t) {
+    static void install(const uint8_t *u, const uint8_t *d, uint32_t count) {
         if (u) { memcpy(at->up,u,16); at->keyed = true; ++at->installs; }
+        if (u || count) at->count = count;
         if (d) memcpy(at->down,d,16);
     }
     static void invalidate() { at->keyed = false; }
@@ -744,6 +746,7 @@ void test_unheard_receiver_keeps_the_sticks() {
     air.wait(10);
     TEST_ASSERT_TRUE(air.telemetryOf(1));
     TEST_ASSERT_LESS_THAN(4,air.e[1].longest);
+    TEST_ASSERT_EQUAL(1,air.e[1].installs); // that exchange was only about the telemetry, the sticks go on with their key
 }
 // Six seconds without telemetry, so a short fade doesn't pass it on
 void test_telemetry_stays_with_the_first_during_a_fade() {
@@ -850,6 +853,10 @@ void test_free_slots_after_a_start() {
     air.wait(1); air.fresh(); air.wait(20);
     TEST_ASSERT_UINT_WITHIN(5,250,air.e[1].sent); // it uses every other telemetry slot of 1:8
     TEST_ASSERT_GREATER_THAN(3420,air.rc); // of 4000 slots, 3500 are for the TX
+    air.off(1); air.on(1); air.until(3); air.wait(1);
+    TEST_ASSERT_TRUE(air.e[0].link->fresh());
+    TEST_ASSERT_FALSE(air.e[0].link->several());
+    TEST_ASSERT_FALSE(air.e[1].link->useSlot(1)); // it gets to know about these slots after a restart, too
     air.wait(10);
     TEST_ASSERT_FALSE(air.e[0].link->fresh());
     air.fresh(); air.wait(10);
@@ -873,11 +880,19 @@ void test_new_key_only_for_the_only_receiver() {
     uint8_t up[16]; memcpy(up,air.e[0].up,16);
     air.off(1); air.on(1); air.until(3);
     TEST_ASSERT_NOT_EQUAL(0,memcmp(up,air.e[0].up,16));
+    // Both ends count from the same slot on. An RX that gets the key later also gets the count of the TX's latest packet,
+    // so that it doesn't take older ones.
+    TEST_ASSERT_NOT_EQUAL(0,air.e[1].count);
+    TEST_ASSERT_EQUAL(air.e[0].count,air.e[1].count);
     air.on(2); air.until(3); air.wait(5);
+    TEST_ASSERT_UINT_WITHIN(400,air.slot - 1400,air.e[2].count);
     memcpy(up,air.e[0].up,16);
     air.off(2); air.wait(60); // the TX can't know whether it is off or only not heard
-    air.off(1); air.on(1); air.until(3);
-    TEST_ASSERT_EQUAL_MEMORY(up,air.e[0].up,16);
+    for (int n = 0; n < 2; ++n) { // and doesn't forget it when the other one gets the key again
+        air.off(1); air.on(1); air.until(3);
+        TEST_ASSERT_EQUAL_MEMORY(up,air.e[0].up,16);
+        TEST_ASSERT_TRUE(air.e[0].link->several());
+    }
 }
 // The slot after a SYNC is for RXs without keys, and if there was no SYNC for a second, the one after an envelope.
 void test_free_slot_after_sync_and_envelope() {
@@ -966,6 +981,32 @@ void test_call_without_an_answer_ends() {
     air.fresh(); air.wait(20);
     TEST_ASSERT_LESS_THAN(20,air.fragments);
     TEST_ASSERT_GREATER_THAN(3850,air.rc); // of 4000
+}
+// An RX that asks but hears nothing is called for ten seconds. In that time all slots are for the sticks and the call:
+// the envelope that goes out every second with several RXs has to wait.
+void test_no_envelopes_during_a_call() {
+    Air air(2); air.until(5); air.wait(31);
+    air.off(2); air.on(2);
+    while (!air.e[2].inStep) air.step();
+    air.e[2].hears = false;
+    for (unsigned i=0; !air.e[0].link->busy(); ++i) { TEST_ASSERT_LESS_THAN(1000,i); air.step(); }
+    air.fresh(); air.wait(9);
+    TEST_ASSERT_TRUE(air.e[0].link->busy());
+    TEST_ASSERT_EQUAL(0,air.envelopes);
+    TEST_ASSERT_GREATER_THAN(400,air.fragments);
+    TEST_ASSERT_LESS_THAN(4,air.e[1].longest);
+}
+// After its start the TX is in an exchange with an RX that goes off. Another one doesn't have to wait until that is
+// given up after ten seconds.
+void test_another_receiver_comes_first_when_the_called_one_is_gone() {
+    for (int n = 0; n < 10; ++n) {
+        Air air(2); air.until(5); air.wait(3 + n * .1);
+        air.off(0); air.wait(1); air.on(0);
+        air.e[2].heard = false;
+        while (!air.e[0].link->sendsData()) air.step(); // the CONFIRM goes out
+        air.off(1); air.e[2].heard = true;
+        TEST_ASSERT_LESS_THAN(5,air.until(20));
+    }
 }
 // In Wide mode the slot decides which switch goes with the sticks. The TX calls an RX that is hard to hear for a long
 // time, in every other slot. That must not be the slots of the same switches again and again.
@@ -1154,6 +1195,8 @@ int main() {
     RUN_TEST(test_free_slot_after_sync_and_envelope);
     RUN_TEST(test_telemetry_with_frequent_syncs);
     RUN_TEST(test_call_without_an_answer_ends);
+    RUN_TEST(test_no_envelopes_during_a_call);
+    RUN_TEST(test_another_receiver_comes_first_when_the_called_one_is_gone);
     RUN_TEST(test_all_switches_get_through_during_a_call);
     RUN_TEST(test_receiver_that_is_not_called_makes_room);
     RUN_TEST(test_rests_are_short_when_slots_are_rare);

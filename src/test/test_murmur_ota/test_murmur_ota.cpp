@@ -1023,6 +1023,159 @@ void test_sync_out_of_step_needs_three_packets()
     }
 }
 
+// The same without a SYNC, also if the count has just come with a key: then one packet would be enough otherwise.
+void test_expecting_a_new_key_needs_three_packets()
+{
+    const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        OtaUpdateSerializers(smWideOr8ch, size);
+        OtaNonce = 100;
+        MurmurInit(false);
+        MurmurInstallSessionKeys(up, down, 100);
+        MurmurExpectNewKey();
+        for (unsigned i = 1; i <= 3; ++i) {
+            OtaNonce = 100 + i; MurmurTrackNonce();
+            TEST_ASSERT_EQUAL(i == 3, receivePeer(100 + i, size));
+        }
+    }
+}
+
+// An exchange through the production hooks. Then the keys of peerPacket() go in. Returns the count of the next packet.
+// answers: the RX stops there, because its answer to the HELLO doesn't get through
+static uint32_t connect(bool tx, uint8_t size, bool answers = false)
+{
+    static uint8_t localRandom, peerRandom;
+    localRandom = 10; peerRandom = 60;
+    const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
+    uint8_t master[16], message[MurmurSession::MessageSize], frame[6];
+    OtaUpdateSerializers(smWideOr8ch, size);
+    OtaNonce = 0;
+    MurmurInit(tx, fixtureRandom, &localRandom);
+    MurmurGetEncKey(master);
+    MurmurSession peer(!tx, master, fixtureRandom, &peerRandom, tx ? 0x12345 : 0);
+    MurmurSessionFrames in, out;
+    if (!tx) { peer.start(message); out.queue(message); }
+    while (!peer.active() || !MurmurSessionReady()) {
+        TEST_ASSERT_LESS_THAN(200, OtaNonce);
+        ++OtaNonce; MurmurTrackNonce();
+        OTA_Packet_s packet{};
+        if (out.next(frame)) {
+            packet.std.type = PACKET_TYPE_SESSION;
+            memcpy(reinterpret_cast<uint8_t *>(&packet) + 1, frame, 6);
+            OtaGeneratePacketCrc(&packet);
+            TEST_ASSERT_TRUE(OtaValidatePacketCrc(&packet));
+        }
+        MurmurPoll(0);
+        packet = {};
+        if (!MurmurPrepareSessionPacket(&packet)) continue;
+        if (answers && (reinterpret_cast<uint8_t *>(&packet)[1] & 15) != 15) return 0;
+        if (in.receive(reinterpret_cast<uint8_t *>(&packet) + 1, 6, message)) {
+            uint8_t reply[MurmurSession::MessageSize];
+            if (peer.receiveFramed(message, reply) & MurmurSession::Send) out.queue(reply);
+        }
+    }
+    uint32_t counter = OtaNonce;
+    MurmurInstallSessionKeys(up, down, counter);
+    while (MurmurNeedsTelemetry()) { // until some packets have come in, the READY goes out again
+        TEST_ASSERT_LESS_THAN(200, counter);
+        OtaNonce = ++counter; MurmurTrackNonce();
+        TEST_ASSERT_TRUE(receivePeer(counter, size));
+    }
+    MurmurPoll(0);
+    return counter + 1;
+}
+static OTA_Packet_s syncPacket(uint8_t size)
+{
+    OtaUpdateSerializers(smWideOr8ch, size);
+    MurmurInit(true);
+    OTA_Packet_s sync{};
+    sync.std.type = PACKET_TYPE_SYNC;
+    OtaGeneratePacketCrc(&sync);
+    return sync;
+}
+
+// A SYNC frees the next odd telemetry slot, at both ends. The packet count and the ratio give the number of a slot.
+void test_sync_frees_a_telemetry_slot()
+{
+    const auto used = [](uint8_t nonce) { OtaNonce = nonce; return MurmurUseTelemetrySlot(64); };
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) for (bool tx : {true, false}) {
+        OTA_Packet_s sync = syncPacket(size);
+        if (tx) MurmurInit(true); else connect(false, size);
+        for (unsigned nonce : {0, 64, 128, 192}) TEST_ASSERT_TRUE(used(nonce));
+        if (tx) OtaGeneratePacketCrc(&sync); else TEST_ASSERT_TRUE(OtaValidatePacketCrc(&sync));
+        TEST_ASSERT_TRUE(used(128));
+        TEST_ASSERT_FALSE(used(192));
+        TEST_ASSERT_TRUE(used(64));
+    }
+}
+
+// An answer that doesn't get through leaves out some slots, in case another RX is just as strong. During an exchange
+// (1:2) it leaves out whole blocks, but single ones when there are only a few per second.
+void test_ratio_decides_how_an_answer_rests()
+{
+    for (uint8_t denom : {2, 64}) {
+        connect(false, OTA8_PACKET_SIZE, true);
+        unsigned inside = 0;
+        bool last = true;
+        for (unsigned slot = 0; slot < 4000; ++slot) {
+            OtaNonce = slot * denom;
+            const bool used = MurmurUseTelemetrySlot(denom);
+            if (used != last && slot % 4) ++inside;
+            last = used;
+        }
+        if (denom == 2) TEST_ASSERT_EQUAL(0, inside); else TEST_ASSERT_GREATER_THAN(100, inside);
+    }
+}
+
+// An RX that hears the TX but can't read its packets for a second asks for the new key. Until then its telemetry could
+// not be read either.
+void test_receiver_with_an_old_key_asks()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        OTA_Packet_s sync = syncPacket(size), packet{};
+        const uint32_t counter = connect(false, size);
+        TEST_ASSERT_FALSE(MurmurPrepareSessionPacket(&packet)); // telemetry
+        TEST_ASSERT_TRUE(OtaValidatePacketCrc(&sync));
+        MurmurPoll(1100);
+        TEST_ASSERT_TRUE(MurmurPrepareSessionPacket(&packet));
+        TEST_ASSERT_EQUAL_UINT8(PACKET_TYPE_SESSION, packet.std.type);
+        TEST_ASSERT_EQUAL_UINT8(15, reinterpret_cast<uint8_t *>(&packet)[1]);
+        OtaNonce = counter; MurmurTrackNonce();
+        TEST_ASSERT_TRUE(receivePeer(counter, size)); // the key is good after all
+        TEST_ASSERT_FALSE(MurmurPrepareSessionPacket(&packet));
+    }
+}
+
+// In Wide mode the slot decides which switch goes with the sticks. A call for another RX takes every other slot, but
+// leaves out one whose switch had to give way the last time. The packets of the other modes are all the same.
+void test_switches_take_turns_with_a_call()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        connect(true, size);
+        unsigned came[8] = {}, oldest = 0, fragments = 0, sticks = 0;
+        for (unsigned slot = 0; slot < 1600; ++slot) {
+            ++OtaNonce; MurmurTrackNonce();
+            MurmurPoll(slot * 5);
+            OTA_Packet_s packet{};
+            if (OtaNonce % 2 == 0) { // the other RX goes on to ask
+                packet.std.type = PACKET_TYPE_SESSION;
+                reinterpret_cast<uint8_t *>(&packet)[1] = 15;
+                reinterpret_cast<uint8_t *>(&packet)[2] = 7;
+                OtaGeneratePacketCrc(&packet);
+                TEST_ASSERT_TRUE(OtaValidatePacketCrc(&packet));
+                continue;
+            }
+            if (MurmurPrepareSessionPacket(&packet)) { ++fragments; continue; }
+            ++sticks;
+            came[((OtaNonce & 7) + (OtaNonce >> 3 & 1)) % 8] = slot;
+            if (slot > 100) for (unsigned last : came) if (slot - last > oldest) oldest = slot - last;
+        }
+        if (size == OTA4_PACKET_SIZE) TEST_ASSERT_LESS_THAN(60, oldest);
+        else TEST_ASSERT_UINT_WITHIN(20, sticks, fragments);
+        TEST_ASSERT_GREATER_THAN(250, fragments);
+    }
+}
+
 // While the TX gives its key to another RX, it sends the sticks in every other slot: with the same key, and no count twice.
 void test_sticks_go_on_while_another_receiver_gets_the_key()
 {
@@ -1341,6 +1494,11 @@ int main()
     RUN_TEST(test_count_of_a_new_key_begins_with_the_exchange);
     RUN_TEST(test_new_telemetry_key_keeps_the_count_of_the_sticks);
     RUN_TEST(test_sync_out_of_step_needs_three_packets);
+    RUN_TEST(test_expecting_a_new_key_needs_three_packets);
+    RUN_TEST(test_sync_frees_a_telemetry_slot);
+    RUN_TEST(test_ratio_decides_how_an_answer_rests);
+    RUN_TEST(test_receiver_with_an_old_key_asks);
+    RUN_TEST(test_switches_take_turns_with_a_call);
     RUN_TEST(test_sticks_go_on_while_another_receiver_gets_the_key);
     RUN_TEST(test_failed_validation_has_fixed_crypto_budget);
     RUN_TEST(test_acquisition_revisits_epochs_after_nonce_phase_recovers);
