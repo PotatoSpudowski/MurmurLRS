@@ -38,6 +38,7 @@ public:
     // slot: its number, the same at both ends. many: the ratio is 1:2, as in an exchange
     bool ICACHE_RAM_ATTR useSlot(uint8_t slot, bool many = true);
     bool ICACHE_RAM_ATTR busy() const; // an exchange needs many telemetry slots
+    bool ICACHE_RAM_ATTR needsKey() const; // RX: it can't read the TX's packets, or is in an exchange
     bool ICACHE_RAM_ATTR company() const; // TX: an RX that we don't hear may be waiting for us
     bool ICACHE_RAM_ATTR several() const; // TX: there is more than one RX, so one that we don't hear may be flying
     bool ICACHE_RAM_ATTR fresh() const; // TX: it has just started, so other RXs may still need its new key

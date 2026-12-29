@@ -145,6 +145,12 @@ bool ICACHE_RAM_ATTR MurmurLink::busy() const
     return output_ || (tx_ ? !ready_ : asks());
 }
 
+bool ICACHE_RAM_ATTR MurmurLink::needsKey() const
+{
+    MurmurLock lock;
+    return !ready_ || wrongKeys_ || output_;
+}
+
 bool ICACHE_RAM_ATTR MurmurLink::hasAuthenticatedData() const
 {
     MurmurLock lock;

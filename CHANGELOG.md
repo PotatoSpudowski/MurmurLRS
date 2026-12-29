@@ -8,6 +8,7 @@ All notable changes to MurmurLRS are documented here.
 
 - Fix a second receiver that took control away from the first one. When another aircraft with the same binding phrase was switched on near the transmitter, the link moved to it within seconds, and the aircraft in the air lost control for good. Now every receiver with the phrase gets the sticks, as in ExpressLRS, and one of them at a time sends telemetry. Switch on only the aircraft that you fly, or give them different Model Match numbers: they all react to the sticks and to the arm switch.
 - Fix two receivers that blocked each other's handshake for good when the transmitter heard both equally well.
+- Fix a receiver that never got control again after a transmitter restart when it was not the one selected in a team race.
 - Shorten receiver restarts at fast packet rates. Control comes back 0.2 to 0.3 s earlier on average at 200 Hz and 0.4 to 0.8 s earlier at 333 Hz.
 - Fix handshake states in which the transmitter could wait without limit for a receiver that was already in another key exchange. It now starts a new handshake.
 - Fix a reconnect that could take up to 2.2 s longer than in v0.11.0: one stray handshake message no longer makes the transmitter drop a key exchange that is about to finish.

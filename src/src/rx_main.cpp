@@ -501,12 +501,18 @@ bool ICACHE_RAM_ATTR HandleSendDataDl()
 #if defined(MURMUR_ENCRYPT)
     murmurSlotIsFree = false;
 #endif
-    if ((connectionState == disconnected) || (ExpressLRS_currTlmDenom == 1) || (alreadyTLMresp == true) || (modresult != 0) || !teamraceHasModelMatch)
+    if ((connectionState == disconnected) || (ExpressLRS_currTlmDenom == 1) || (alreadyTLMresp == true) || (modresult != 0)
+#if !defined(MURMUR_ENCRYPT)
+        || !teamraceHasModelMatch
+#endif
+        )
     {
         return false; // don't bother sending tlm if disconnected or TLM is off
     }
 #if defined(MURMUR_ENCRYPT)
-    if (!MurmurUseTelemetrySlot(ExpressLRS_currTlmDenom))
+    // In a team race the receiver that isn't selected is silent, too. But after a restart of the TX it has to get
+    // the new key, or it would never see that it is selected again.
+    if (!MurmurUseTelemetrySlot(ExpressLRS_currTlmDenom) || !(teamraceHasModelMatch || MurmurNeedsKey()))
     {
         murmurSlotIsFree = true;
         alreadyTLMresp = true; // the TX doesn't send now, so don't count a missed packet

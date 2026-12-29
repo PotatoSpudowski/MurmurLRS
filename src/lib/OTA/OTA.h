@@ -247,6 +247,7 @@ bool MurmurOutOfStep();
 bool MurmurPrepareSessionPacket(OTA_Packet_s *packet);
 // Once per telemetry slot. RX: false to leave it free for another RX. TX: false if the RX does that
 bool MurmurUseTelemetrySlot(uint8_t denom);
+bool MurmurNeedsKey(); // RX: it has to send, or it can't read the packets of the TX
 bool MurmurCompany(); // TX: an RX that we don't hear may be waiting for us
 bool MurmurSeveralReceivers(); // TX: an RX that we don't hear may be flying
 bool MurmurHasJustStarted(); // TX: the RX that it has found may not be the only one that needs the new key

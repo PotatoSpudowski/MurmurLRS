@@ -335,6 +335,11 @@ bool ICACHE_RAM_ATTR MurmurUseTelemetrySlot(uint8_t denom)
     return !murmur_link || murmur_link->useSlot(OtaNonce / denom, denom == 2);
 }
 
+bool ICACHE_RAM_ATTR MurmurNeedsKey()
+{
+    return murmur_link && murmur_link->needsKey();
+}
+
 bool ICACHE_RAM_ATTR MurmurCompany()
 {
     return murmur_link && murmur_link->company();

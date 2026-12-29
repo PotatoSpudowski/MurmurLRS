@@ -600,6 +600,7 @@ struct Air {
         uint8_t up[16], down[16];
         bool keyed = false, inStep = false;
         bool hears = true, heard = true; // the TX, by the TX
+        bool selected = true; // in a team race
         double weak = 0; // part of its packets that the TX doesn't hear
         unsigned gap = 0, longest = 0; // slots in a row without RC
         unsigned installs = 0, sent = 0, telemetry = 0; // slots that it has used, packets with its telemetry that came in
@@ -659,6 +660,7 @@ struct Air {
             unsigned senders = 0;
             for (int k=1; k<4; ++k) if (e[k].link && e[k].inStep && e[k].link->useSlot(number)) {
                 End &x = e[k];
+                if (!x.selected && !x.link->needsKey()) continue; // as HandleSendDataDl()
                 ++x.sent; ++senders;
                 const bool session = x.link->takeFrame(f);
                 const bool tlm = !session && x.link->sendsData();
@@ -778,6 +780,41 @@ void test_tx_restart_with_two_receivers() {
             TEST_ASSERT_EQUAL_MEMORY(air.e[1].up,air.e[2].up,16);
         }
         TEST_ASSERT_LESS_THAN(weak ? 90 : 30,sum); // 4.5 and 1.5 s on average
+    }
+}
+// In a team race a switch picks one RX, and the other one sends nothing. After a restart of the TX it has to get the
+// new key anyway, or it would never see that it is picked again.
+void test_receiver_that_is_not_selected_gets_the_key() {
+    for (int alone = 0; alone < 2; ++alone) {
+        Air air; air.until(3);
+        if (!alone) { air.on(2); air.until(5); }
+        air.wait(5);
+        air.e[1].selected = false;
+        for (int n = 0; n < 3; ++n) {
+            air.wait(12);
+            if (!alone) TEST_ASSERT_TRUE(air.telemetryOf(2)); // after 6 s of silence
+            air.fresh(); air.wait(10);
+            TEST_ASSERT_EQUAL(0,air.e[1].sent);
+            TEST_ASSERT_LESS_THAN(4,air.e[1].longest);
+            TEST_ASSERT_LESS_THAN(4,alone ? 0 : air.e[2].longest);
+            TEST_ASSERT_EQUAL(0,air.fragments); // the TX calls nobody
+            if (n < 2) { air.off(0); air.wait(1); air.on(0); }
+            if (n < 2) TEST_ASSERT_LESS_THAN(3,air.until(10));
+        }
+        // Also when the TX hears nobody and asks for telemetry
+        air.off(2); air.fresh(); air.wait(20);
+        TEST_ASSERT_EQUAL(0,air.e[1].sent);
+        // But it doesn't leave the TX with half of an exchange: that would go on to call
+        air.off(0); air.wait(1); air.on(0);
+        while (!air.sticks(1)) air.step();
+        air.e[1].heard = false; air.wait(25); air.e[1].heard = true;
+        air.wait(5); air.fresh(); air.wait(5);
+        TEST_ASSERT_EQUAL(0,air.fragments);
+        TEST_ASSERT_EQUAL(0,air.e[1].sent);
+        air.e[1].selected = true; air.wait(5);
+        TEST_ASSERT_TRUE(air.telemetryOf(1));
+        air.e[1].link->requestRestart();
+        TEST_ASSERT_TRUE(air.e[1].link->needsKey()); // its count has come to an end
     }
 }
 // The TX restarts while the RX in the air can't be reached for over a minute. The other one says that it isn't the only
@@ -1077,6 +1114,7 @@ int main() {
     RUN_TEST(test_telemetry_stays_with_the_first_during_a_fade);
     RUN_TEST(test_restarts_with_two_receivers);
     RUN_TEST(test_tx_restart_with_two_receivers);
+    RUN_TEST(test_receiver_that_is_not_selected_gets_the_key);
     RUN_TEST(test_tx_restart_with_a_receiver_out_of_reach);
     RUN_TEST(test_free_slots_after_a_start);
     RUN_TEST(test_new_key_only_for_the_only_receiver);

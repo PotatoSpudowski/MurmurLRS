@@ -258,6 +258,9 @@ exchange, so that the seven fragments of a REPLY fit into one, and single slots 
 It is one in four if the RX has met another one. Else it is one in eight, and one in four only after
 sixteen times as long, because an RX that is alone and hard to hear loses time by it.
 
+**Team race.** An RX that is not selected sends no telemetry. While it needs a key, it does.
+Otherwise it would never get the new key after a restart of the TX, and never see that it is selected.
+
 **Dynamic power.** With more than one RX the TX uses the configured power, because the one that flies
 may be another one than the one whose telemetry it reads. In the first minute after an exchange the
 power doesn't go down.
@@ -270,6 +273,7 @@ Limits:
   is on, until the TX doesn't hear that one any more.
 - Commands from the Lua script, such as the one for receiver Wi-Fi, reach every RX that is on.
   Stock ExpressLRS does the same.
+- In a team race, the sticks change over at once and telemetry after six to eight seconds.
 - With more than one RX, one slot in 16 is for telemetry instead of one in 64 or 128. In the first
   thirty seconds after a start of both ends it is one in eight.
 - After a restart of the TX, a packet rate that is picked before all RXs are connected again leaves
