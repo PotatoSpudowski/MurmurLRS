@@ -608,6 +608,7 @@ void test_one_match_elsewhere_does_not_move_the_count()
                 TEST_ASSERT_TRUE(receivePeer(counter, size));
                 TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
             }
+            TEST_ASSERT_FALSE(MurmurOutOfStep());
         }
     }
 }
@@ -638,6 +639,7 @@ static unsigned followCount(uint8_t size, int distance, unsigned replayed, unsig
         TEST_ASSERT_TRUE(receivePeer(counter + distance, size));
         TEST_ASSERT_EQUAL_UINT8(1, MurmurTestDecryptAttempts());
     }
+    TEST_ASSERT_EQUAL(distance != -1, MurmurOutOfStep());
     return good;
 }
 
@@ -812,6 +814,77 @@ void test_different_counts_do_not_confirm_each_other()
                 }
                 TEST_ASSERT_LESS_OR_EQUAL_UINT(3, good);
             }
+        }
+    }
+}
+
+// The TX has stood still, or started anew. When its packets fit again, whole epochs away, it is on other channels,
+// so the RX must not stay connected with the few that it hears.
+void test_packets_whole_epochs_away_are_out_of_step()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (int distance : {-4 * 256, -256, -256 - 1, 256, 256 - 1, 4 * 256}) {
+            for (unsigned found = 0; found < 3; ++found) {
+                uint32_t counter = lockReceiver(size);
+                if (found == 1) receiveDamaged(counter, size, false, 20); // then it is another search
+                // Nothing is heard for so long that the TX doesn't use a number twice.
+                for (unsigned i = 0; i < 1100; ++i) { OtaNonce = ++counter; MurmurTrackNonce(); }
+                TEST_ASSERT_FALSE(MurmurOutOfStep());
+                unsigned good = 0;
+                do {
+                    TEST_ASSERT_LESS_THAN_UINT(100, ++good);
+                    OtaNonce = ++counter; MurmurTrackNonce();
+                } while (!receivePeer(counter + distance, size));
+                TEST_ASSERT_TRUE(MurmurOutOfStep());
+                // It stays so until the RX gives up the connection or hears a SYNC.
+                OtaNonce = ++counter; MurmurTrackNonce();
+                TEST_ASSERT_TRUE(receivePeer(counter + distance, size));
+                TEST_ASSERT_TRUE(MurmurOutOfStep());
+                if (found == 2) MurmurSyncNonce();
+                else MurmurResetCounter();
+                TEST_ASSERT_FALSE(MurmurOutOfStep());
+            }
+        }
+    }
+}
+
+// Our count may be whole epochs behind when a SYNC has moved it, after a disconnect or a rate change, and with new keys.
+void test_finding_the_count_is_not_out_of_step()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (unsigned change = 0; change < 3; ++change) {
+            uint32_t counter = lockReceiver(size);
+            if (change == 0) {
+                // Our slots have stood still over the end of an epoch, and the SYNC tells only the lower eight bits.
+                counter = 2 * 256 + 250;
+                OtaNonce = counter; MurmurTrackNonce();
+                counter += 9;
+                OtaNonce = counter; MurmurSyncNonce();
+            } else if (change == 1) {
+                MurmurResetCounter();
+                counter += 3 * 256;
+            } else {
+                const uint8_t up[16] = {1,2,3,4}, down[16] = {5,6,7,8};
+                MurmurInstallSessionKeys(up, down);
+                counter = 2 * 256 + OtaNonce;
+            }
+            unsigned good = 0;
+            do {
+                TEST_ASSERT_LESS_THAN_UINT(200, ++good);
+                OtaNonce = ++counter; MurmurTrackNonce();
+            } while (!receivePeer(counter, size));
+            TEST_ASSERT_FALSE(MurmurOutOfStep());
+            // From now on the count is right, and the next move is one too many.
+            for (unsigned i = 0; i < 300; ++i) {
+                OtaNonce = ++counter; MurmurTrackNonce();
+                TEST_ASSERT_TRUE(receivePeer(counter, size));
+                TEST_ASSERT_FALSE(MurmurOutOfStep());
+            }
+            do {
+                TEST_ASSERT_LESS_THAN_UINT(500, ++good);
+                OtaNonce = ++counter; MurmurTrackNonce();
+            } while (!receivePeer(counter + 256, size));
+            TEST_ASSERT_TRUE(MurmurOutOfStep());
         }
     }
 }
@@ -1051,6 +1124,8 @@ int main()
     RUN_TEST(test_match_elsewhere_does_not_hide_our_count);
     RUN_TEST(test_slot_slip_during_the_search);
     RUN_TEST(test_different_counts_do_not_confirm_each_other);
+    RUN_TEST(test_packets_whole_epochs_away_are_out_of_step);
+    RUN_TEST(test_finding_the_count_is_not_out_of_step);
     RUN_TEST(test_failed_validation_has_fixed_crypto_budget);
     RUN_TEST(test_acquisition_revisits_epochs_after_nonce_phase_recovers);
     RUN_TEST(test_learned_nonce_offset_remains_fast_across_wrap);

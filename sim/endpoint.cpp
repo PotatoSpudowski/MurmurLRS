@@ -32,6 +32,7 @@ extern void MurmurResyncCounter(uint32_t) __attribute__((weak)); // absent in ol
 extern bool MurmurSessionChanged() __attribute__((weak)); // absent in older firmware
 extern void MurmurSyncNonce();
 extern bool MurmurNonceAligned() __attribute__((weak)); // absent in older firmware
+extern bool MurmurOutOfStep() __attribute__((weak)); // absent in older firmware
 #endif
 
 // common.cpp is not linked (it pulls in radio drivers); OTA.cpp needs this on RX.
@@ -593,7 +594,11 @@ void rx_loop()
         lq_reset();
         rf_multiplier = 1;
     }
-    if (state == connected && now_ms - last_valid_ms > cfg.disconnect_ms)
+    if (state == connected && (now_ms - last_valid_ms > cfg.disconnect_ms
+#if defined(MURMUR_ENCRYPT)
+        || (MurmurOutOfStep && MurmurOutOfStep())
+#endif
+        ))
         lost_connection();
     // GotConnection(): PFD lock assumed; LQ must exceed minLqForChaos() (4 here).
     if (state == tentative &&

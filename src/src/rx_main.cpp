@@ -2605,7 +2605,11 @@ void loop()
     cycleRfMode(now);
 
     uint32_t localLastValidPacket = LastValidPacket; // Required to prevent race condition due to LastValidPacket getting updated from ISR
-    if ((connectionState == connected) && ((int32_t)ExpressLRS_currAirRate_RFperfParams->DisconnectTimeoutMs < (int32_t)(now - localLastValidPacket))) // check if we lost conn.
+    if ((connectionState == connected) && (((int32_t)ExpressLRS_currAirRate_RFperfParams->DisconnectTimeoutMs < (int32_t)(now - localLastValidPacket)) // check if we lost conn.
+#if defined(MURMUR_ENCRYPT)
+        || MurmurOutOfStep() // only a SYNC tells where the TX is
+#endif
+        ))
     {
         LostConnection(true);
     }
