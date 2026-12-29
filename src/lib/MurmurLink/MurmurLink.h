@@ -175,6 +175,9 @@ private:
     void call(uint32_t now, uint16_t to, bool renew);
     void offer(uint32_t count);
     void publish(const uint8_t message[MurmurSession::MessageSize]);
+    uint16_t ids_[4] = {}; // of our latest messages: twelve bits of the tag, then the transfer ID (0: none)
+    uint8_t nextId_ = 0; // the oldest of them
+    uint8_t transferId(const uint8_t wire[MurmurSessionFrames::WireSize]);
     void finished(uint32_t now, bool newUplink);
     void apply(uint8_t result, const uint8_t out[MurmurSession::MessageSize], uint32_t now);
 

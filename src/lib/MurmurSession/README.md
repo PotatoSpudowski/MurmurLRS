@@ -161,7 +161,9 @@ first, and then as one for itself. Fragment 0 carries the type, which sets the
 fragment count. Any other type is sent whole in ten fragments.
 This fits the six-byte standard payload and also fits the full-resolution
 payload without growing OTA packet sizes. On the radio link the transfer ID is
-four bits of the message's tag, so a message sent again keeps its ID; it is an
+four bits of the message's tag, so a message sent again keeps its ID. If one of
+the sender's last four messages has the same one, the peer may still have
+fragments of that, so the new message takes the next free ID. The ID is an
 assembly aid, not an authentication or replay mechanism.
 
 Assembly uses two fixed slots, so frames of another message do not discard the

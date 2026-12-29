@@ -154,8 +154,8 @@ public:
     static uint8_t pack(const uint8_t message[MurmurSession::MessageSize], uint8_t wire[WireSize]);
     // The tag in a packed message. No other part of it is different in every REPLY.
     static const uint8_t *tag(const uint8_t wire[WireSize]);
-    // The transfer ID MurmurLink sends a packed message under: four bits of its
-    // tag, so a message sent again keeps its ID and a different one rarely shares it.
+    // The transfer ID for a packed message: four bits of its tag, so a message sent
+    // again keeps its ID. MurmurLink takes another one if a message just before has it.
     static uint8_t transferId(const uint8_t wire[WireSize]) { return tag(wire)[0] & 15; }
     static void unpack(const uint8_t wire[WireSize], uint8_t message[MurmurSession::MessageSize]);
     static uint8_t fragments(uint8_t type); // of a message of this type on the wire
