@@ -224,7 +224,7 @@ scalar multiplication on ESP8285 at 160 MHz (it has no instruction for the high
 half of a 32x32-bit product), about 10 ms on ESP32. A real
 `Unified_ESP8285_2400_RX` build grows by 10.6 KB of flash and 576 bytes of static
 RAM. The X25519 code runs from flash, in the main loop only, so IRAM use grows by
-only 0.25 KB. The X25519 call chain needs about 0.8 KB of stack.
+only 0.2 KB. The X25519 call chain needs about 0.8 KB of stack.
 
 When an exchange activates, the ephemeral secret, the peer's public key and the
 shared secret are erased. Field temporaries are erased after every step, and
