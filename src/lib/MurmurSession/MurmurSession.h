@@ -42,7 +42,10 @@ public:
     bool busy() const;
     // Current time in ms, for the age of a displaced exchange (RX). Without calls,
     // every exchange counts as new.
-    void tick(uint32_t now) { now_ = now; }
+    void tick(uint32_t now) {
+        now_ = now;
+        if (haveSpare_ && now_ - spareAt_ >= kSpareMs) haveSpare_ = false;
+    }
     bool getKeys(uint8_t uplink[16], uint8_t downlink[16]) const;
     bool active() const { return active_; }
     // Whether a READY from MurmurSessionFrames is the active session's. Any other
@@ -101,11 +104,11 @@ private:
 // Bounded, allocation-free framing for six-byte OTA payloads. Full-resolution
 // packets use the same envelope; the adapter must clear unused bytes and apply
 // the existing outer CRC. Only a fully authenticated message may change state.
-class MurmurSessionFrames {
+class MurmurSessionAssembler {
 public:
     static constexpr size_t FrameSize = 6;
     static constexpr size_t WireSize = 55; // up to 11 fragments of 5 bytes
-    MurmurSessionFrames();
+    MurmurSessionAssembler();
     // The wire leaves out transcript bytes the receiver already holds: HELLO takes
     // 10 fragments, REPLY 11, CONFIRM and READY 4. pack() returns the fragment
     // count; unpack() restores the message layout with those bytes zero.
@@ -115,8 +118,6 @@ public:
     static uint8_t transferId(const uint8_t wire[WireSize]);
     static void unpack(const uint8_t wire[WireSize], uint8_t message[MurmurSession::MessageSize]);
     static uint8_t fragments(uint8_t type); // of a message of this type on the wire
-    void queue(const uint8_t message[MurmurSession::MessageSize]);
-    bool next(uint8_t out[FrameSize]);
     // Output is unpacked; pass it to MurmurSession::receiveFramed().
     bool receive(const uint8_t *frame, size_t length,
                  uint8_t out[MurmurSession::MessageSize]);
@@ -132,9 +133,17 @@ private:
         bool used;
     };
     static constexpr uint8_t kVotes = 4;
-    uint8_t outgoing_[WireSize];
     Slot slots_[2]; // two messages assembled at once
     uint8_t last_ = 2; // the slot receive() delivered last (2: none)
+};
+
+class MurmurSessionFrames : public MurmurSessionAssembler {
+public:
+    MurmurSessionFrames();
+    void queue(const uint8_t message[MurmurSession::MessageSize]);
+    bool next(uint8_t out[FrameSize]);
+private:
+    uint8_t outgoing_[WireSize];
     uint8_t sendId_, cursor_, count_, pass_;
     bool haveOutgoing_, sending_;
 };

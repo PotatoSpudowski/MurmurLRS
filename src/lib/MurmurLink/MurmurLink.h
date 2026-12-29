@@ -25,7 +25,7 @@ public:
 #endif
 private:
     MurmurSession session_;
-    MurmurSessionFrames assembler_;
+    MurmurSessionAssembler assembler_;
     Install install_;
     Invalidate invalidate_;
     bool tx_;
@@ -37,7 +37,7 @@ private:
     bool probing_ = false; // TX: new handshake pending while the current keys stay in use
     bool noEntropy_ = false; // TX: the last start got no key pair; retry after 10 s
     bool output_ = false;
-    uint8_t outgoing_[MurmurSessionFrames::WireSize] = {}, incoming_[8][6] = {}; // outgoing_: the packed message
+    uint8_t outgoing_[MurmurSessionAssembler::WireSize] = {}, incoming_[8][6] = {}; // outgoing_: the packed message
     uint8_t id_ = 0, cursor_ = 0, fragments_ = 10, head_ = 0, count_ = 0, sparse_ = 0, idle_ = 0;
     uint8_t idleRun_ = 0; // idle envelopes since the last handshake fragment from the peer
     // TX: since the last publish, authenticated downlink or finished exchange, whole

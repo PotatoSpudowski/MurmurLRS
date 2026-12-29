@@ -257,6 +257,10 @@ state with every output (see Boot entropy).
   If a sliced start fails during background work, the TX waits ten seconds
   before retrying, just as it does for an immediate entropy failure. A
   failed probe leaves the active session available.
+- RX keeps a displaced exchange for up to five seconds from its original
+  timestamp. Once the loop observes expiry, a clock rollover cannot make
+  that spare exchange eligible again. The link uses the receive-only
+  assembler because its radio mailbox already holds the outgoing message.
 - RX repeats READY until authenticated uplink proves the TX received it. Repeated
   confirmations never reinstall keys. HELLO replies are limited to one in 16
   downlink opportunities while the RX has recent authenticated traffic.

@@ -449,7 +449,7 @@ uint8_t MurmurSession::receiveFramed(const uint8_t in[MessageSize], uint8_t out[
     return result;
 }
 
-uint8_t MurmurSessionFrames::pack(const uint8_t message[MurmurSession::MessageSize], uint8_t wire[WireSize])
+uint8_t MurmurSessionAssembler::pack(const uint8_t message[MurmurSession::MessageSize], uint8_t wire[WireSize])
 {
     memset(wire, 0, WireSize);
     memcpy(wire, message, 2);
@@ -470,7 +470,7 @@ uint8_t MurmurSessionFrames::pack(const uint8_t message[MurmurSession::MessageSi
     }
 }
 
-void MurmurSessionFrames::unpack(const uint8_t wire[WireSize], uint8_t message[MurmurSession::MessageSize])
+void MurmurSessionAssembler::unpack(const uint8_t wire[WireSize], uint8_t message[MurmurSession::MessageSize])
 {
     memset(message, 0, MurmurSession::MessageSize);
     memcpy(message, wire, 2);
@@ -482,12 +482,12 @@ void MurmurSessionFrames::unpack(const uint8_t wire[WireSize], uint8_t message[M
     }
 }
 
-uint8_t MurmurSessionFrames::fragments(uint8_t type)
+uint8_t MurmurSessionAssembler::fragments(uint8_t type)
 {
     return type == 3 || type == 4 ? 4 : type == 2 ? 11 : 10;
 }
 
-uint8_t MurmurSessionFrames::transferId(const uint8_t wire[WireSize])
+uint8_t MurmurSessionAssembler::transferId(const uint8_t wire[WireSize])
 {
     // The tag follows the version and type bytes in CONFIRM and READY, the TX
     // public key in HELLO, and the RX public key and number in REPLY. The RX sends
@@ -497,12 +497,16 @@ uint8_t MurmurSessionFrames::transferId(const uint8_t wire[WireSize])
     return wire[type == 3 || type == 4 ? 2 : type == 2 ? 38 : 34] & 15;
 }
 
+MurmurSessionAssembler::MurmurSessionAssembler()
+{
+    memset(slots_, 0, sizeof(slots_));
+}
+
 MurmurSessionFrames::MurmurSessionFrames()
     : sendId_(0), cursor_(0), count_(10), pass_(0),
       haveOutgoing_(false), sending_(false)
 {
     memset(outgoing_, 0, sizeof(outgoing_));
-    memset(slots_, 0, sizeof(slots_));
 }
 
 void MurmurSessionFrames::queue(const uint8_t message[MurmurSession::MessageSize])
@@ -535,8 +539,8 @@ bool MurmurSessionFrames::next(uint8_t out[FrameSize])
     return true;
 }
 
-bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
-                                  uint8_t out[MurmurSession::MessageSize])
+bool MurmurSessionAssembler::receive(const uint8_t *frame, size_t length,
+                                     uint8_t out[MurmurSession::MessageSize])
 {
     if (length != FrameSize) return false;
     const uint8_t id = frame[0] >> 4;
@@ -604,7 +608,7 @@ bool MurmurSessionFrames::receive(const uint8_t *frame, size_t length,
     return true;
 }
 
-void MurmurSessionFrames::used()
+void MurmurSessionAssembler::used()
 {
     if (last_ < 2) slots_[last_].used = true;
 }

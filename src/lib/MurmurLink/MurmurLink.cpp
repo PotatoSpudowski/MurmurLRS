@@ -13,15 +13,15 @@ MurmurLink::MurmurLink(bool tx, const uint8_t key[16], MurmurSession::Random ran
 
 void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
 {
-    uint8_t wire[MurmurSessionFrames::WireSize];
-    const uint8_t fragments = MurmurSessionFrames::pack(message, wire);
+    uint8_t wire[MurmurSessionAssembler::WireSize];
+    const uint8_t fragments = MurmurSessionAssembler::pack(message, wire);
     MurmurLock lock;
     if (!output_ || memcmp(wire, outgoing_, sizeof(wire))) {
         memcpy(outgoing_, wire, sizeof(wire));
         // Take the ID from the message's tag: a rebooted sender does not start
         // again at the IDs of its previous session, and a message sent again
         // after another one keeps its ID, so the peer keeps its fragments.
-        id_ = MurmurSessionFrames::transferId(wire);
+        id_ = MurmurSessionAssembler::transferId(wire);
         // Start a whole pass, at the next pass's first fragment: quick changes between
         // messages still cover every fragment instead of always restarting at 0.
         const uint8_t pass = (cursor_ + fragments_ - 1) / fragments_;
@@ -45,6 +45,7 @@ void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
     }
     if ((frame[0] & 15) >= 11) return; // indices 11-14 are unused
     idleRun_ = 0;
+    if (count_ && !memcmp(incoming_[(head_ + count_ - 1) % 8], frame, 6)) return;
     if (count_ == 8) return; // Drop whole frames on overflow; sender cycles them.
     memcpy(incoming_[(head_ + count_) % 8], frame, 6);
     ++count_;
@@ -245,7 +246,7 @@ void MurmurLink::poll(uint32_t now)
         // ID, must not drop an exchange that the RX may already have completed.
         MurmurLock lock;
         if (outgoing_[1] == 3) { // 3: CONFIRM
-            if (strayRun_ < kLostStrayRun) strayRun_ += MurmurSessionFrames::fragments(message[1]);
+            if (strayRun_ < kLostStrayRun) strayRun_ += MurmurSessionAssembler::fragments(message[1]);
             if (strayMessages_ < kStrayMessages) ++strayMessages_;
             if (strayMessages_ >= kStrayMessages) stray_ = true;
         }
