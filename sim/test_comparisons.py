@@ -38,3 +38,18 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(bool(fails["tree"]), total > direct)
             if total > direct:
                 self.assertEqual(fails["tree"][0][1]["values"][0], total - direct)
+
+    def test_selected_episodes_match_full_soak(self):
+        selected = stress.soak(200, 1, [172, 181])
+        self.assertEqual(len(selected), 2 * stress.LINK_SEEDS)
+        self.assertEqual(selected, [c for c in stress.soak(200, 1) if c["episode"] in (172, 181)])
+
+    def test_rate_return_requires_reconnection(self):
+        cases = [c for c in stress.rates() if "rate,at=18.71,len=7.9" in c["args"]]
+        self.assertEqual(len(cases), 3)
+        clean = dict(channel_errors=0, end_connected=True, events=[["rate", 26.61, 26.61]],
+                     gaps=[], rx_failsafes=0)
+        stuck = dict(clean, end_connected=False, gaps=[[22.77, -1]])
+        rows = [{"stock": clean, "base": clean, "tree": run} for run in (clean, stuck, clean)]
+        groups = stress.summarize(cases, rows, ["base", "tree"])
+        self.assertTrue(stress.compare(groups, {"tree": []}, ["base", "tree"], "base"))

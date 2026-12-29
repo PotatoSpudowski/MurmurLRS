@@ -10,7 +10,7 @@ Runs a MurmurLRS (or stock ExpressLRS) transmitter and receiver against each oth
 | Encryption, tags, counter/epoch acquisition, replay window | Real: `OTA.cpp` MurmurLRS hooks, `src/lib/MurmurEncrypt` |
 | Session handshake, fragment mailboxes, rekey rules | Real: `src/lib/MurmurLink`, `src/lib/MurmurSession` |
 | Packet interval, telemetry ratio, hop interval, packet size, time on air, sensitivity, timeouts | Real tables from `src/src/common.cpp`, extracted by `gen_tables.py` |
-| Which packet goes out in each slot, SYNC timing, telemetry slots, RX connection states and failsafe | Modelled in `endpoint.cpp`, following `tx_main.cpp` and `rx_main.cpp`; each rule names its firmware function |
+| Which packet goes out in each slot, SYNC timing, telemetry slots, RX connection states and failsafe | Modelled in `endpoint.cpp`, following `tx_main.cpp` and `rx_main.cpp`; each rule names its firmware function. The Makefile reads from `tx_main.cpp` how the transmitter repeats SYNCs around a rate change and when telemetry is overdue, and how long it looks for the receiver on each rate when the rate is changed right after a restart |
 | Saving settings | Modelled in `endpoint.cpp`: the flash write blocks that end's main loop and radio. Both ends save a new packet rate, and the receiver also saves its power-on counter on the first SYNC after a restart. `murmurSaveTentative()` keeps the new connection meanwhile, without it the receiver drops it. `--tx-save-ms` (default 5, about what an ESP32 needs for one entry) and `--rx-save-ms` (default 35, an ESP8285 rewriting a flash sector) |
 | How the receiver looks for the transmitter's packet rate | Modelled in `endpoint.cpp`, following `cycleRfMode()`. The Makefile reads its rules and waiting times from `rx_main.cpp`. Only two rates exist here, the current one and `--alt-rate`. A real receiver that has restarted searches up to 20, so if it leaves the right one, it needs much longer to come back than it does here |
 | Radio channel | Modelled in `linksim.cpp`: free-space path loss plus environment loss, shared shadowing, slow fading per antenna or frequency, per-packet fading, a logistic packet-error curve around the rate's sensitivity |
@@ -18,7 +18,7 @@ Runs a MurmurLRS (or stock ExpressLRS) transmitter and receiver against each oth
 
 Each endpoint is a shared library with its own copy of the firmware globals, so TX and RX run in one process without touching each other's state. The simulator compares CH1–12 with the transmitted values, allowing for quantization. CH6–12 have distinct fixed values so a switch in the wrong channel is detectable. The comparison skips the first second after a detected rate change while auxiliary channels refill.
 
-Not modelled: CPU time (so the ESP8285 interrupt budget is not tested), PFD timing drift, a search through more than two packet rates, dynamic power, MSP/MAVLink traffic, flight-controller failsafe delays, and physical boot time.
+Not modelled: CPU time (so the ESP8285 interrupt budget is not tested), slot timing (PFD drift, restarting the slot timer), a search through more than two packet rates, dynamic power, a change of the switch mode, the longer announcement of a rate change above 200 Hz (the simulator stops at 10 SYNCs), saving a new rate before the change, MSP/MAVLink traffic, flight-controller failsafe delays, and physical boot time.
 
 ## Build and run
 
@@ -41,7 +41,15 @@ make bench          # baseline + everything below, about 5 minutes on 4 cores
 
 The endpoint libraries use `MURMUR_BINDING_PHRASE` if set. Unset it to use the public CI fixture `ci-only-not-a-secret`. Keep real credentials out of simulator builds. The standalone reconnect harness uses its own fixed test key.
 
-Both endpoint builds share the working tree’s simulator, scheduling model and generated rate tables. The Makefile extracts a few RX settings from each revision, but edits to the firmware main loops are not automatically simulated. Check model parity before drawing conclusions about changes there.
+Both endpoint builds share the working tree’s simulator, scheduling model and generated rate tables. The Makefile extracts a few RX and TX settings from each revision, but edits to the firmware main loops are not automatically simulated. Check model parity before drawing conclusions about changes there.
+
+To investigate a range result, run the same preset and antenna setup over more paired seeds. The full benchmark still uses five seeds. These commands use the same comparison rule and save the per-seed results separately in `results/range-*.json`.
+
+```sh
+python3 -I run_benchmarks.py --range-check v12-xr4-900 true --seeds 5
+python3 -I run_benchmarks.py --range-check v12-xr4-900 true --seeds 50
+python3 -I run_benchmarks.py --range-check v12-xr4-900 gemini --seeds 50
+```
 
 ## Presets
 
@@ -93,6 +101,12 @@ Common options: `--firmware murmur|stock|both`, `--tlm N` (telemetry ratio enum,
 `--ppm-tx`, `--ppm-rx` set crystal error and `--ms-offset` starts `millis()` near its wrap. The JSON output lists each fault as it happened and every control gap over 500 ms.
 
 `python3 -I stress.py --builds name=dir,...` runs seven families (flapping, reboots at every handshake step, stalls, rate changes, clock, noise, and a random soak with pass/fail rules) on each build and stock, and writes `results/stress.md`: reconnect time after each fault (typical, 95th percentile, worst), runs that never reconnect, unexplained gaps, bad RC frames and failsafes, with a command to reproduce every failure. About a minute on 4 cores. With `--baseline name` it exits with status 1 for more runs ending without control, more unexpected bad frames in a test group, or a new or worse soak failure. The default reference is stock.
+
+To repeat selected soak episodes, use their zero-based report IDs and the original `--soak-seed` (default 1). The rates family also runs a fixed 120-second case where both endpoints restart before the transmitter returns to its original rate.
+
+```sh
+python3 -I stress.py --families soak --soak-episodes 172 181 --builds tree=build,master=build/baseline --baseline master --out results/selected.md
+```
 
 The JSON field `channel_errors` counts all wrong RC frames. The stress report lists the subset decoded directly from injected uplink junk (`junk_channel_errors`) separately. Only this subset is excluded from the integrity check. Downlink noise and scheduled noise that never replaces a packet give no exemption. Errors on later frames still count.
 

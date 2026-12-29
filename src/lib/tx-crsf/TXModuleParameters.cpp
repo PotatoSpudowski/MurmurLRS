@@ -8,6 +8,7 @@
 #include "POWERMGNT.h"
 #include "SX12xxDriverCommon.h"
 #include "config.h"
+#include "device.h"
 #include "helpers.h"
 #include "deferred.h"
 #include "msptypes.h"
@@ -636,20 +637,47 @@ static void updateFolderName_VtxAdmin()
   }
 }
 
+// The packet rate for the menus: a new one shows up at once, also while it isn't saved
+uint8_t TXModuleEndpoint::GetPacketRateIdx() const
+{
+  const uint8_t waiting = waitingRate;
+  return waiting != UINT8_MAX ? waiting : config.GetRate();
+}
+
+// For CheckWaitingRate(), UINT8_MAX for none
+void TXModuleEndpoint::SetWaitingRate(uint8_t idx)
+{
+  if (waitingRate != idx)
+  {
+    waitingRate = idx;
+    devicesTriggerEvent(EVENT_CONFIG_MODEL_CHANGED); // for updateParameters()
+  }
+}
+
+// Only from the main loop, with SetSyncSpam() after it
+void TXModuleEndpoint::SavePacketRate(uint8_t idx)
+{
+  const auto modParams = get_elrs_airRateConfig(idx);
+  config.SetRate(idx);
+  config.SetSwitchMode(adjustSwitchModeForAirRate((OtaSwitchMode_e)config.GetSwitchMode(), modParams->PayloadLength));
+  // Force Gemini when using dual band modes.
+  if (RadioBandMod::isBDUAL(modParams->radio_type))
+    config.SetAntennaMode(TX_RADIO_MODE_GEMINI);
+}
+
 void TXModuleEndpoint::SetPacketRateIdx(uint8_t idx, bool forceChange)
 {
   if (idx >= RATE_MAX)
     return;
 
+  const bool isWaiting = waitingRate != UINT8_MAX;
   uint8_t actualRate = adjustPacketRateForBaud(idx);
   // No change, don't do anything
-  if (actualRate == ExpressLRS_currAirRate_Modparams->index)
+  if (actualRate == ExpressLRS_currAirRate_Modparams->index && !isWaiting)
     return;
 
   const auto newModParams = get_elrs_airRateConfig(actualRate);
   uint8_t newSwitchMode = adjustSwitchModeForAirRate((OtaSwitchMode_e)config.GetSwitchMode(), newModParams->PayloadLength);
-  // Force Gemini when using dual band modes.
-  uint8_t newAntennaMode = RadioBandMod::isBDUAL(newModParams->radio_type) ? TX_RADIO_MODE_GEMINI : config.GetAntennaMode();
   // If the switch mode is going to change, block the change while connected
   bool isDisconnected = connectionState == disconnected;
   // Don't allow the switch mode to change if the TX is in mavlink mode
@@ -658,17 +686,20 @@ void TXModuleEndpoint::SetPacketRateIdx(uint8_t idx, bool forceChange)
   bool isMavlinkMode = config.GetLinkMode() == TX_MAVLINK_MODE;
   if (forceChange || (newSwitchMode == OtaSwitchModeCurrent) || (isDisconnected && !isMavlinkMode))
   {
+    setWarningFlag(LUA_FLAG_ERROR_BAUDRATE, actualRate != idx);
+    if (isWaiting || RxMayMissRateChange())
+    {
+      SetWaitingRate(idx); // CheckWaitingRate() does the rest. The last pick counts
+      return;
+    }
     // This must be deferred because this can be called from any thread.
     // Deferring it forces it to run in the main loop, which otherwise
     // would cause a race condition with the syncspam needing to get out
     // before the rate change
-    deferExecutionMillis(10, [actualRate, newSwitchMode, newAntennaMode]() {
-      config.SetRate(actualRate);
-      config.SetSwitchMode(newSwitchMode);
-      config.SetAntennaMode(newAntennaMode);
+    deferExecutionMillis(10, [this, actualRate]() {
+      SavePacketRate(actualRate);
       SetSyncSpam();
     });
-    setWarningFlag(LUA_FLAG_ERROR_BAUDRATE, actualRate != idx);
     // No need to set OtaSerializers, the rate is changing so all of that will be reconfigured
   } else {
     setWarningFlag(LUA_FLAG_ERROR_CONNECTED, true);
@@ -989,7 +1020,7 @@ void TXModuleEndpoint::registerParameters()
 void TXModuleEndpoint::updateParameters()
 {
   bool isMavlinkMode = config.GetLinkMode() == TX_MAVLINK_MODE;
-  uint8_t currentRate = adjustPacketRateForBaud(config.GetRate());
+  uint8_t currentRate = adjustPacketRateForBaud(GetPacketRateIdx());
 #if defined(RADIO_LR1121) || defined(RADIO_LR2021)
   // calculate currentRfBand from current packet-rate
   currentRfBand = RadioBandMod::getBand(get_elrs_airRateConfig(currentRate)->radio_type);

@@ -17,6 +17,7 @@ void scheduleRebootTime(unsigned long inMs);
  ***/
 #if defined(TARGET_TX)
 void SetSyncSpam();
+bool RxMayMissRateChange();
 #endif
 
 /***

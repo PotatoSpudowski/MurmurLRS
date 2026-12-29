@@ -56,6 +56,7 @@ uint64_t rng_state, rng_boot;
 bool last_ready;
 bool saving;                      // in config.Commit(): main loop blocked, radio idle
 uint32_t save_since;
+uint8_t saved_rate;               // config.GetRate() or GetRateInitialIdx(): in flash, so it survives a reboot
 
 // TX
 uint32_t tx_channels[CRSF_NUM_CHANNELS];
@@ -64,12 +65,37 @@ uint8_t sync_slot;                // syncSlot in SendRCdataToRF()
 uint8_t sync_spam;                // syncSpamCounter
 uint32_t last_tlm_ms;             // LastTLMpacketRecv_Ms
 bool tx_listening;                // TelemetryRcvPhase == ttrpExpectingTelem
-bool rate_pending;                // config.GetRate() != current rate, waiting for the spam to end
+bool rate_pending;                // WantedRate() != current rate, waiting for the spam to end
+bool rate_unsaved;                // config.IsModified()
+constexpr uint8_t kNoRate = 0xFF;
+uint8_t waiting_rate;             // waitingRate: picked in the menu when the RX could miss the change
+uint8_t last_picked;              // lastPicked in CheckWaitingRate()
+uint32_t uart_connected_ms;       // UartConnected_Ms: when the TX started to send
+uint32_t no_answer_since;         // NoAnswerSince_Ms
+bool rx_answered;                 // rxAnswered
 uint8_t sync_spam_after;          // syncSpamCounterAfterRateChange
+bool tlm_since_rate_change;       // tlmSinceRateChange
+#if defined(SIM_TX_SYNC_BURST)
+constexpr bool kSpamUntilTlm = true;
+#else
+constexpr bool kSpamUntilTlm = false; // stock, and MurmurLRS before tlmSinceRateChange
+#endif
+constexpr uint8_t kSpamAfter = kSpamUntilTlm ? 40 : 10; // syncSpamAmountAfterRateChange
+#if defined(SIM_TX_LONG_ANNOUNCE)
+constexpr bool kLongAnnounce = true;
+#else
+constexpr bool kLongAnnounce = false; // stock, and MurmurLRS before SyncSpamAmountBeforeChange()
+#endif
+#if defined(SIM_TX_SPAM_SLOT3)
+constexpr uint8_t kSecondSpamSlot = 3;
+#else
+constexpr uint8_t kSecondSpamSlot = 2; // stock, and MurmurLRS before secondSpamSlot. Telemetry at 1:2
+#endif
 
 // RX
 bool timer_running;
 uint32_t last_valid_ms;           // LastValidPacket
+uint32_t tentative_ms;            // murmurTentativeMillis
 uint32_t last_sync_ms;            // LastSyncPacket
 uint8_t lq_bits[13];              // LQCalc over the last 100 slots
 uint8_t lq_pos;
@@ -87,7 +113,6 @@ bool alt_is_old;                  // murmurAltIsOld
 uint32_t got_connection_ms;       // GotConnectionMillis
 uint32_t alt_since;               // murmurAltSince
 uint8_t seen_rate;                // murmurSeenRate
-uint8_t saved_rate;               // config.GetRateInitialIdx(): in flash, so it survives a reboot
 bool counting_boots;              // config.GetPowerOnCounter() != 0: from boot to the first SYNC, or 2 s
 uint32_t boot_ms;
 bool save_pending;                // config.IsModified()
@@ -100,6 +125,11 @@ constexpr bool kKeepsLink = false; // stock, and MurmurLRS without murmurSaveTen
 constexpr bool kTentativeStays = true;
 #else
 constexpr bool kTentativeStays = false; // cycleRfMode() leaves the rate while the session is being keyed
+#endif
+#if defined(SIM_RX_NEEDS_NEW_DATA)
+constexpr bool kNeedsNewData = true;
+#else
+constexpr bool kNeedsNewData = false; // MurmurLRS before murmurTentativeMillis: data from before the SYNC will do
 #endif
 #if !defined(SIM_RX_OLD_RATE_MEMORY)
 #define SIM_RX_OLD_RATE_MEMORY 0 // murmurOldRateMemory; MurmurLRS without it forgets the old rate at once
@@ -221,21 +251,79 @@ void update_connection()
     else if (state == connected) state = disconnected;
 }
 
+// tx_main.cpp RxMayMissRateChange()
+bool rx_may_miss_rate_change()
+{
+#if defined(SIM_TX_WAITS_FOR_RX)
+    const EpConfig &saved = cfg.rate_enum == saved_rate ? cfg : alt;
+    return !last_tlm_ms && now_ms - uart_connected_ms < SIM_TX_WAITS_FOR_RX * (uint32_t)saved.disconnect_ms;
+#else
+    return false; // stock, and MurmurLRS before waitingRate
+#endif
+}
+
+// tx_main.cpp SetSyncSpam() after a rate change
+void announce_rate()
+{
+    rate_pending = true;
+    sync_spam = 3;
+    if (kLongAnnounce) { // SyncSpamAmountBeforeChange()
+        const uint32_t hop_cycle = alt.fhss_channels * alt.hop_interval * alt.interval_us;
+        const uint32_t slots_per_sync = tlm_denom == 2 && kSecondSpamSlot == 2 ? cfg.hop_interval : 2;
+        const uint32_t after_first = std::min<uint32_t>(120000, hop_cycle) / (slots_per_sync * cfg.interval_us);
+        sync_spam = std::min<uint32_t>(std::max<uint32_t>(1 + after_first, 3), 10);
+    }
+    sync_spam_after = kSpamAfter;
+}
+
+// tx_main.cpp CheckWaitingRate(): go to the picked rate, and look for the RX on both in turns until it answers.
+void check_waiting_rate()
+{
+#if defined(SIM_TX_LOOK_MS)
+    if (waiting_rate == kNoRate) {
+        last_picked = kNoRate;
+        return;
+    }
+    if (rate_pending) return;
+    const bool is_there = waiting_rate == cfg.rate_enum;
+    const bool no_answer = now_ms - no_answer_since > std::max<uint32_t>(SIM_TX_LOOK_MS, SIM_TX_LOOK_SLOTS * cfg.interval_us / 1000);
+    const bool answering = rx_answered && !no_answer;
+    if (rx_may_miss_rate_change() ? is_there && rx_answered && session_ready() : is_there || last_tlm_ms || !answering) {
+        rate_unsaved = waiting_rate != saved_rate; // SavePacketRate()
+        if (!is_there) announce_rate();
+        else if (rate_unsaved) sync_spam = 3;
+        waiting_rate = kNoRate;
+        return;
+    }
+    uint8_t next = cfg.rate_enum;
+    if (!answering && (next != saved_rate || !session_ready())) {
+        if (waiting_rate != last_picked) next = waiting_rate;
+        else if (no_answer) next = next == saved_rate ? waiting_rate : saved_rate;
+    }
+    last_picked = waiting_rate;
+    if (next != cfg.rate_enum) announce_rate();
+#endif
+}
+
 // tx_main.cpp SendRCdataToRF()
 int send_rc(uint8_t *buf)
 {
     WORD_ALIGNED_ATTR OTA_Packet_s pkt = {};
-    const uint32_t interval = state == connected ? cfg.sync_connected_ms : cfg.sync_disconnected_ms;
+    uint32_t interval = state == connected ? cfg.sync_connected_ms : cfg.sync_disconnected_ms;
+#if defined(SIM_TX_SYNC_OVERDUE)
+    if (now_ms - last_tlm_ms > (uint32_t)tlm_denom * cfg.interval_us * SIM_TX_SYNC_OVERDUE) interval = cfg.sync_disconnected_ms;
+#endif
     const uint8_t nonce_hop = OtaNonce % cfg.hop_interval;
     // syncSpamCounter, or syncSpamCounterAfterRateChange on the sync channel.
-    const bool spam = (sync_spam || (sync_spam_after && on_sync_channel())) && (nonce_hop == 1 || nonce_hop == 2);
+    const bool spam = (sync_spam || (sync_spam_after && on_sync_channel())) && (nonce_hop == 1 || nonce_hop == kSecondSpamSlot);
     if (spam || (sync_slot / 2 <= nonce_hop && now_ms - sync_last_sent > interval && on_sync_channel())) {
         // GenerateSyncPacketData(): while spamming, announce the configured rate.
         const uint8_t rate = sync_spam && rate_pending ? alt.rate_enum : cfg.rate_enum;
         if (sync_spam) --sync_spam;
         if (sync_spam_after && rate == cfg.rate_enum) {
             --sync_spam_after;
-            if (state == connected) sync_spam_after = 0; // connected again after the change
+            // connected again after the change
+            if (state == connected && (tlm_since_rate_change || !kSpamUntilTlm)) sync_spam_after = 0;
         }
         if (spam) sync_slot = 0;
         pkt.std.type = PACKET_TYPE_SYNC;
@@ -273,9 +361,14 @@ bool tx_receive(OTA_Packet_s *pkt)
     if (!OtaValidatePacketCrc(pkt)) { ++st.recv_bad; return false; }
     ++st.recv_ok;
 #if defined(MURMUR_ENCRYPT)
-    if (pkt->std.type == PACKET_TYPE_SESSION) return true;
+    if (pkt->std.type == PACKET_TYPE_SESSION) {
+        no_answer_since = now_ms;
+        rx_answered = true;
+        return true;
+    }
 #endif
     last_tlm_ms = now_ms;
+    tlm_since_rate_change = true;
     return true;
 }
 #endif
@@ -320,6 +413,7 @@ void set_saved_rate(uint8_t rate)
 void tentative_connection()
 {
     state = tentative;
+    tentative_ms = now_ms;
     ChannelDataReset();
     OtaResetChannelDataComplete();
     timer_running = true;
@@ -496,6 +590,7 @@ void rx_loop()
     if (state == tentative &&
 #if defined(MURMUR_ENCRYPT)
         MurmurHasAuthenticatedData() && now_ms - last_valid_ms <= cfg.disconnect_ms &&
+        (!kNeedsNewData || (int32_t)(last_valid_ms - tentative_ms) >= 0) &&
 #endif
         lq_count() > 4) {
         state = connected;
@@ -518,9 +613,7 @@ void boot(uint32_t t)
 #else
         0;
 #endif
-#if defined(SIM_RX)
     if (cfg.rate_enum != saved_rate) apply_alt_rate(); // starts on the saved rate
-#endif
     ++rng_boot;
     rng_state = cfg.seed ^ (rng_boot * 0xD1B54A32D192ED03ULL);
     memcpy(UID, cfg.uid, 6);
@@ -542,6 +635,10 @@ void boot(uint32_t t)
     sync_spam = 0;
     sync_spam_after = 0;
     rate_pending = false;
+    rate_unsaved = false;
+    waiting_rate = last_picked = kNoRate;
+    uart_connected_ms = no_answer_since = t;
+    tlm_since_rate_change = rx_answered = false;
     last_tlm_ms = 0;
     tx_listening = false;
 #else
@@ -660,23 +757,30 @@ void api_loop(uint32_t t)
 #if defined(SIM_TX)
 #if defined(MURMUR_ENCRYPT)
     // tx_main.cpp loop(): announce a session change with sync spam (absent in older revisions).
-    if (MurmurSessionChanged && MurmurSessionChanged()) sync_spam = 1;
+    if (MurmurSessionChanged && MurmurSessionChanged() && !(kLongAnnounce && sync_spam)) sync_spam = 1; // RequestSync()
 #endif
+    check_waiting_rate();
     // CheckConfigChangePending()/ChangeRadioParams(): switch once the spam has gone out.
-    if (rate_pending && (saving || !sync_spam)) {
-        if (!saving) { // ConfigChangeCommit() saves first
+    if ((rate_pending || rate_unsaved) && (saving || !sync_spam)) {
+        if (!saving && rate_unsaved) { // ConfigChangeCommit() saves first
             start_save();
             return;
         }
         saving = false;
-        rate_pending = false;
-        apply_alt_rate();
-        fhss_index = 0;
-        OtaNonce = 0;
+        if (rate_pending) {
+            apply_alt_rate();
+            fhss_index = 0;
+            OtaNonce = 0;
 #if defined(MURMUR_ENCRYPT)
-        MurmurResetCounter();
+            MurmurResetCounter();
 #endif
-        sync_spam_after = 10;
+            tlm_since_rate_change = false;
+            no_answer_since = now_ms;
+            rx_answered = false;
+            sync_spam_after = kSpamAfter;
+        }
+        if (rate_unsaved) saved_rate = cfg.rate_enum;
+        rate_pending = rate_unsaved = false;
     }
     update_connection();
 #else
@@ -713,11 +817,16 @@ void api_set_alt_rate(const EpConfig *c) { alt = *c; have_alt = true; }
 void api_switch_rate()
 {
 #if defined(SIM_TX)
-    // SetSyncSpam() after a rate change in the Lua menu.
-    if (!have_alt || rate_pending) return;
-    rate_pending = true;
-    sync_spam = 3;
-    sync_spam_after = 10;
+    // TXModuleEndpoint::SetPacketRateIdx() from the Lua menu, for the rate that is not selected there.
+    const bool waiting = waiting_rate != kNoRate;
+    if (!have_alt || ((rate_pending || rate_unsaved) && !waiting)) return;
+    if (waiting || rx_may_miss_rate_change()) {
+        const uint8_t selected = waiting ? waiting_rate : cfg.rate_enum;
+        waiting_rate = selected == cfg.rate_enum ? alt.rate_enum : cfg.rate_enum;
+    } else {
+        rate_unsaved = true;
+        announce_rate();
+    }
 #endif
 }
 
