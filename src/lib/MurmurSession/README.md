@@ -213,19 +213,18 @@ in a simulated link that loses packets in both directions:
 
 | Packet loss | 200 and 333 Hz | 50 Hz | 25 Hz |
 | --- | --- | --- | --- |
-| 5% | 0.1 s | 0.4 to 0.7 s | 0.7 to 1.1 s |
-| 20% | 0.1 to 0.2 s | 0.7 to 1.3 s | 2.0 to 3.2 s |
+| 5% | up to 0.1 s | 0.2 to 0.4 s | 0.3 to 0.6 s |
+| 20% | none | up to 0.2 s | up to 0.3 s |
 
-The RX drops a connection it has not confirmed yet after 2.5 s without SYNC at
-50 Hz and 4 s at 25 Hz. With heavy loss the longer handshake more often outlasts
-that, and the RX has to find the TX again.
+The RX doesn't lose the TX while a longer handshake is under way, because the
+fragments of the TX keep a connection that is not confirmed yet.
 
 Estimated from instruction counts, not measured on hardware: about 60-90 ms per
 scalar multiplication on ESP8285 at 160 MHz (it has no instruction for the high
 half of a 32x32-bit product), about 10 ms on ESP32. A real
-`Unified_ESP8285_2400_RX` build grows by 9.7 KB of flash and 560 bytes of static
-RAM; IRAM use is unchanged because the code runs from flash, in the main loop
-only. The X25519 call chain needs about 0.8 KB of stack.
+`Unified_ESP8285_2400_RX` build grows by 10.6 KB of flash and 576 bytes of static
+RAM. The X25519 code runs from flash, in the main loop only, so IRAM use grows by
+only 0.25 KB. The X25519 call chain needs about 0.8 KB of stack.
 
 When an exchange activates, the ephemeral secret, the peer's public key and the
 shared secret are erased. Field temporaries are erased after every step, and
