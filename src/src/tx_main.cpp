@@ -587,13 +587,26 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
 
   // InitialFreq has been set, so lets also reset the FHSS Idx and Nonce.
   FHSSsetCurrIndex(0);
-  OtaNonce = 0;
 #if defined(MURMUR_ENCRYPT)
+  // An RX that has missed the change away from this rate still counts here for up to DisconnectTimeoutMs. If our new
+  // count fitted its own, it would stay connected, although the channels don't fit. So start half a round of the count
+  // away from it.
+  static expresslrs_mod_settings_s *leftRate;
+  static uint8_t leftNonce;
+  static uint32_t leftMs;
+  const uint8_t oldNonce = OtaNonce;
+  const uint32_t now = millis();
+  OtaNonce = ModParams == leftRate ? (leftNonce + (now - leftMs) * 1000 / interval + 128) & 0xF8 : 0;
+  leftRate = ExpressLRS_currAirRate_Modparams;
+  leftNonce = oldNonce;
+  leftMs = now;
   extern void MurmurResetCounter();
   MurmurResetCounter();
   tlmSinceRateChange = false;
   rxAnswered = false;
   NoAnswerSince_Ms = millis();
+#else
+  OtaNonce = 0;
 #endif
 
   OtaUpdateSerializers(newSwitchMode, ModParams->PayloadLength);

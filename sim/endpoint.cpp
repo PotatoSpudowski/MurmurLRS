@@ -68,6 +68,9 @@ bool tx_listening;                // TelemetryRcvPhase == ttrpExpectingTelem
 bool rate_pending;                // WantedRate() != current rate, waiting for the spam to end
 bool rate_unsaved;                // config.IsModified()
 constexpr uint8_t kNoRate = 0xFF;
+uint8_t left_rate;                // leftRate in SetRFLinkRate()
+uint8_t left_nonce;               // leftNonce
+uint32_t left_ms;                 // leftMs
 uint8_t waiting_rate;             // waitingRate: picked in the menu when the RX could miss the change
 uint8_t last_picked;              // lastPicked in CheckWaitingRate()
 uint32_t uart_connected_ms;       // UartConnected_Ms: when the TX started to send
@@ -90,6 +93,11 @@ constexpr bool kLongAnnounce = false; // stock, and MurmurLRS before SyncSpamAmo
 constexpr uint8_t kSecondSpamSlot = 3;
 #else
 constexpr uint8_t kSecondSpamSlot = 2; // stock, and MurmurLRS before secondSpamSlot. Telemetry at 1:2
+#endif
+#if defined(SIM_TX_COUNT_AWAY)
+constexpr bool kCountAway = true;
+#else
+constexpr bool kCountAway = false; // stock, and MurmurLRS before leftRate: the count starts at 0 on every rate
 #endif
 
 // RX
@@ -637,7 +645,7 @@ void boot(uint32_t t)
     sync_spam_after = 0;
     rate_pending = false;
     rate_unsaved = false;
-    waiting_rate = last_picked = kNoRate;
+    waiting_rate = last_picked = left_rate = kNoRate;
     uart_connected_ms = no_answer_since = t;
     tlm_since_rate_change = rx_answered = false;
     last_tlm_ms = 0;
@@ -781,9 +789,15 @@ void api_loop(uint32_t t)
         }
         saving = false;
         if (rate_pending) {
+            const uint8_t old_rate = cfg.rate_enum, old_nonce = OtaNonce;
             apply_alt_rate();
             fhss_index = 0;
-            OtaNonce = 0;
+            // Half a round of the count away from an RX that has missed the change away from this rate
+            OtaNonce = kCountAway && cfg.rate_enum == left_rate
+                ? (left_nonce + (now_ms - left_ms) * 1000 / cfg.interval_us + 128) & 0xF8 : 0;
+            left_rate = old_rate;
+            left_nonce = old_nonce;
+            left_ms = now_ms;
 #if defined(MURMUR_ENCRYPT)
             MurmurResetCounter();
 #endif
