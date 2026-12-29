@@ -25,6 +25,7 @@ All notable changes to MurmurLRS are documented here.
 - Fix reconnects that could take over a minute in a deep fade. With new keys the receiver needs three good packets, and every damaged one in between made it start over.
 - Fix receiver restarts that took too long on a very weak link and at slow packet rates. Parts of a handshake now keep the receiver on its new connection too, not only whole messages. With half of the packets lost, control comes back 1.5 s earlier on average at 50 Hz, and in a deep fade 1.7 s earlier at 200 Hz.
 - Fix control that could stay away for good after the handset had sent nothing to the transmitter module for 1 to 2 s. The module went on counting packets but stopped changing channels, and the receiver did not notice. The module now stays in step with the receiver. The same could happen when the pilot undid a packet rate change that the receiver had missed. ExpressLRS has both bugs.
+- Shorten the search of a receiver that restarted while the signal was gone. It looks at the packet rate that worked last again and again, instead of once in each round through all rates. At 200 Hz Full, control comes back about 3 s after the signal instead of 12 s. Finding a transmitter on another rate takes 1 to 2 s longer.
 
 ## v0.11.0 (2026-12-23)
 

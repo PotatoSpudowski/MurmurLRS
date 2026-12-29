@@ -10,6 +10,7 @@
 #include "MeanAccumulator.h"
 #include "PFD.h"
 #include "PWM.h"
+#include "RateSearch.h"
 #include "dynpower.h"
 #include "freqTable.h"
 #include "msp.h"
@@ -902,6 +903,7 @@ static constexpr int32_t murmurOldRateMemory = 10000;
 // where its packets come in. Coming back to that rate can take half a minute.
 static constexpr uint32_t murmurHeardWait = 5000;
 static volatile bool murmurHeard; // packets have come in since the search moved to this rate, and they fit it
+static RateSearch murmurSearch;
 
 // Rates with the same modulation hear each other: the packets of 200Hz Full come in at 250Hz too, and the
 // wait would be in vain. There they are not a whole number of slots apart, or go on when the TX would have
@@ -2020,16 +2022,27 @@ static void cycleRfMode(unsigned long now)
     // Actually cycle the RF mode if not LOCK_ON_FIRST_CONNECTION
     if (LockRFmode == false && (now - RFmodeLastCycled) > (cycleInterval * RFmodeCycleMultiplier))
     {
+        uint8_t nextRate = scanIndex % RATE_MAX;
+#if defined(MURMUR_ENCRYPT)
+        const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
+        // A longer stay is the first one on the saved rate, or packets of the TX have come in here
+        const bool isLonger = RFmodeCycleMultiplier != 1;
+        if (isLonger)
+            murmurSearch.setHome(rate);
+        // A look at that rate takes one cycle, too, so the time of the longer stay doesn't count
+        nextRate = murmurSearch.next(rate, isLonger ? cycleInterval : now - RFmodeLastCycled, nextRate, now);
+#endif
         RFmodeLastCycled = now;
         LastSyncPacket = now;           // reset this variable
         // Display the current air rate to the user as an indicator something is happening
-        SetRFLinkRate(scanIndex % RATE_MAX, false); // switch between rates
+        SetRFLinkRate(nextRate, false); // switch between rates
 #if defined(MURMUR_ENCRYPT)
         murmurHeard = false;
 #endif
         LQCalc.reset100();
         LQCalcDVDA.reset100();
-        scanIndex++;
+        if (nextRate == scanIndex % RATE_MAX)
+            scanIndex++;
         Radio.RXnb();
         DBGLN("%u", ExpressLRS_currAirRate_Modparams->interval);
 
@@ -2110,6 +2123,9 @@ static void ExitBindingMode()
     // Force RF cycling to start at the beginning immediately
     scanIndex = RATE_MAX;
     RFmodeLastCycled = 0;
+#if defined(MURMUR_ENCRYPT)
+    RFmodeCycleMultiplier = 1; // the TX leaves the binding rate now, so the search must not come back to it
+#endif
     LockRFmode = false;
     LostConnection(false);
 
