@@ -35,6 +35,9 @@ public:
     // gives the answer to it later, except for a HELLO, which has to come again.
     // Results are bit flags; reset data counters ONLY on Activated.
     uint8_t start(uint8_t out[MessageSize], uint16_t to = 0);
+    // TX abandons a pending handshake (e.g. a cancelled probe), erasing its
+    // ephemeral state while keeping the active traffic keys.
+    void cancel();
     static uint32_t sender(const uint8_t reply[MessageSize]); // the RX that a REPLY claims to be from
     uint16_t receiver() const { return receiver_; } // RX: own short ID, 0 for none
     bool called() const { return called_; } // RX: the HELLO that it has answered last was for this RX alone
@@ -60,7 +63,10 @@ public:
     bool alone() const; // or that it had some, and has met no other RX since then
     // Current time in ms, for the age of a displaced exchange (RX). Without calls,
     // every exchange counts as new.
-    void tick(uint32_t now) { now_ = now; }
+    void tick(uint32_t now) {
+        now_ = now;
+        if (haveSpare_ && now_ - spareAt_ >= kSpareMs) haveSpare_ = false;
+    }
     // What a CONFIRM or GRANT says besides the key
     enum Flags : uint8_t {
         Mute = 1,    // another RX has the telemetry
@@ -143,11 +149,11 @@ private:
 // Bounded, allocation-free framing for six-byte OTA payloads. Full-resolution
 // packets use the same envelope; the adapter must clear unused bytes and apply
 // the existing outer CRC. Only a fully authenticated message may change state.
-class MurmurSessionFrames {
+class MurmurSessionAssembler {
 public:
     static constexpr size_t FrameSize = 6;
     static constexpr size_t WireSize = 55; // up to 11 fragments of 5 bytes
-    MurmurSessionFrames();
+    MurmurSessionAssembler();
     // The wire leaves out transcript bytes the receiver already holds: HELLO takes
     // 10 fragments, REPLY 11, CONFIRM and READY 4, GRANT 8. pack() returns the fragment
     // count; unpack() restores the message layout with those bytes zero.
@@ -159,8 +165,6 @@ public:
     static uint8_t transferId(const uint8_t wire[WireSize]) { return tag(wire)[0] & 15; }
     static void unpack(const uint8_t wire[WireSize], uint8_t message[MurmurSession::MessageSize]);
     static uint8_t fragments(uint8_t type); // of a message of this type on the wire
-    void queue(const uint8_t message[MurmurSession::MessageSize]);
-    bool next(uint8_t out[FrameSize]);
     // Output is unpacked; pass it to MurmurSession::receiveFramed().
     bool receive(const uint8_t *frame, size_t length,
                  uint8_t out[MurmurSession::MessageSize]);
@@ -185,10 +189,18 @@ private:
         bool used;
     };
     static constexpr uint8_t kVotes = 4, kOld = 12; // kOld: more than the fragments of a HELLO or a REPLY
-    uint8_t outgoing_[WireSize];
     Slot slots_[2]; // two messages assembled at once
     uint8_t last_ = 2; // the slot receive() delivered last (2: none)
     uint8_t at_ = 2; // the slot that the last frame went into (2: none)
+};
+
+class MurmurSessionFrames : public MurmurSessionAssembler {
+public:
+    MurmurSessionFrames();
+    void queue(const uint8_t message[MurmurSession::MessageSize]);
+    bool next(uint8_t out[FrameSize]);
+private:
+    uint8_t outgoing_[WireSize];
     uint8_t sendId_, cursor_, count_, pass_;
     bool haveOutgoing_, sending_;
 };

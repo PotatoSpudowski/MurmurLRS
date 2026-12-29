@@ -27,11 +27,11 @@ inline void MurmurLink::startPass(uint8_t fragments)
 // Take the ID from the message's tag: a rebooted sender does not start again at the IDs of its previous session, and a
 // message sent again after another one keeps its ID, so the peer keeps its fragments. The peer may also still have
 // fragments of our messages before this one. With the same ID they would get mixed up, so then it takes another one.
-uint8_t MurmurLink::transferId(const uint8_t wire[MurmurSessionFrames::WireSize])
+uint8_t MurmurLink::transferId(const uint8_t wire[MurmurSessionAssembler::WireSize])
 {
-    const uint8_t *tag = MurmurSessionFrames::tag(wire);
+    const uint8_t *tag = MurmurSessionAssembler::tag(wire);
     const uint16_t message = tag[1] << 8 | (tag[0] & 0xF0); // enough to know it again
-    uint8_t id = MurmurSessionFrames::transferId(wire);
+    uint8_t id = MurmurSessionAssembler::transferId(wire);
     uint16_t taken = 0;
     for (const uint16_t x : ids_) {
         if (x && (x & 0xFFF0) == message) return x & 15;
@@ -45,14 +45,14 @@ uint8_t MurmurLink::transferId(const uint8_t wire[MurmurSessionFrames::WireSize]
 
 void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
 {
-    uint8_t wire[MurmurSessionFrames::WireSize];
-    const uint8_t fragments = MurmurSessionFrames::pack(message, wire);
+    uint8_t wire[MurmurSessionAssembler::WireSize];
+    const uint8_t fragments = MurmurSessionAssembler::pack(message, wire);
     MurmurLock lock;
     if (!output_ || memcmp(wire, outgoing_, sizeof(wire))) {
         memcpy(outgoing_, wire, sizeof(wire));
         id_ = transferId(wire);
         // An RX that rests must not do it in the same slots with every REPLY.
-        memcpy(&dice_, MurmurSessionFrames::tag(wire), 4);
+        memcpy(&dice_, MurmurSessionAssembler::tag(wire), 4);
         dice_ |= 1;
         startPass(fragments);
         pass_ = fragments;
@@ -107,8 +107,9 @@ void MURMUR_HANDSHAKE_ATTR MurmurLink::receive(const uint8_t frame[6])
         }
         // Nobody is being called, so some RX still answers an earlier call. The last RX may repeat its READY (4),
         // but that has no such fragment.
-        if (!output_ && (!stranger || index >= MurmurSessionFrames::fragments(4))) { asks_ = true; asker_ = 0; }
+        if (!output_ && (!stranger || index >= MurmurSessionAssembler::fragments(4))) { asks_ = true; asker_ = 0; }
     }
+    if (count_ && !memcmp(incoming_[(head_ + count_ - 1) % 8], frame, 6)) return;
     if (count_ == 8) return; // Drop whole frames on overflow; sender cycles them.
     memcpy(incoming_[(head_ + count_) % 8], frame, 6);
     ++count_;
@@ -254,9 +255,10 @@ bool MurmurLink::retryIsDue(uint32_t now) const
     return age >= kRetry && (age >= kRetry + 440 || (lateReply_ & 15) < 6);
 }
 
-// Under the lock
-void MurmurLink::pollTx(uint32_t now)
+// Under the lock. Returns true if it has ended a call.
+bool MurmurLink::pollTx(uint32_t now)
 {
+    bool ended = false;
     healthy_ = ready_ && now - lastGood_ < 1000;
     silent_ = !ready_ || now - lastGood_ >= kKeepTelemetry;
     if (heard_) { lastHeard_ = now; heard_ = false; }
@@ -271,14 +273,18 @@ void MurmurLink::pollTx(uint32_t now)
             output_ = waits_ = asks_ = false;
             paused_ = !back;
             pausedAt_ = now;
+            ended = true;
         }
-    } else if (silence && asks_ && callee_ && asker_ != callee_)
+    } else if (silence && asks_ && callee_ && asker_ != callee_) {
         output_ = false; // but another one is there: poll() calls any RX again
+        ended = true;
+    }
     // Not during an exchange, except when we have no telemetry key: then the RX may have finished it without us
     if (shared_ && (others_ || silent_ || (recent_ && freeIsDue())) && (!output_ || !ready_) && now - lastTold_ >= 1000) {
         lastTold_ = now;
         tell_ = 1;
     }
+    return ended;
 }
 
 // Under the lock
@@ -331,7 +337,7 @@ void MurmurLink::offer(uint32_t count)
 
 MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
 {
-    bool restart, ready, busy, lost, asks, paused, told;
+    bool restart, ready, busy, lost, asks, paused, told, ended = false;
     uint16_t asker;
     {
         MurmurLock lock;
@@ -339,7 +345,7 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
         if (now - sharedAt_ >= kShare) sharing_ = false;
         if (goodData_) { lastGood_ = now; goodData_ = false; }
         if (wasFree_) { lastFree_ = now; wasFree_ = false; }
-        if (tx_) pollTx(now);
+        if (tx_) ended = pollTx(now);
         else pollRx(now);
         restart = restart_;
         restart_ = false;
@@ -353,6 +359,7 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
         lost = confirms() && (idleRun_ >= kLostIdleRun || strays_ >= kLostStrays);
         paused = paused_;
     }
+    if (ended) session_.cancel();
     if (tx_) {
         if (!started_ || restart)
             call(now, 0, true);
@@ -372,7 +379,14 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
     uint8_t frame[6], message[MurmurSession::MessageSize], out[MurmurSession::MessageSize];
     session_.tick(now);
     if (session_.answers()) offer(count);
-    apply(work(out), out, now);
+    const uint8_t done = work(out);
+    if (waits_ && (done & MurmurSession::EntropyFailed)) {
+        MurmurLock lock;
+        waits_ = false;
+        noEntropy_ = true;
+        lastStart_ = now;
+    }
+    apply(done, out, now);
 
     // At most one received frame per loop, and therefore at most one HMAC
     // exchange step. An unauthenticated RF flood cannot make an unbounded loop.
@@ -426,7 +440,7 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
         MurmurLock lock;
         if (tx_) {
             if (reply && (uint16_t)from != callee_) { stranger_ = frame[0] >> 4; asks_ = true; asker_ = from; }
-            else if (confirms() && strays_ < kLostStrays) strays_ += MurmurSessionFrames::fragments(message[1]);
+            else if (confirms() && strays_ < kLostStrays) strays_ += MurmurSessionAssembler::fragments(message[1]);
         } else {
             // The TX talks to another RX. That one has the answer it waits for, so ours is of no use.
             stranger_ = frame[0] >> 4;

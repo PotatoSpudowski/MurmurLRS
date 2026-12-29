@@ -454,6 +454,46 @@ static bool holds(const void *object, size_t size, const uint8_t *secret, size_t
             if (!memcmp(bytes + i, secret + at, 8)) return true;
     return false;
 }
+void test_cancel_erases_pending_values_and_allows_new_pair() {
+    Recorder tr{1}, rr{2};
+    S tx{true, master, Recorder::fill, &tr}, rx{false, master, Recorder::fill, &rr};
+    uint8_t hello[N], reply[N], confirm[N], secret[32], shared[32];
+    startTx(tx, hello);
+    drain(rx);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(hello, N, reply));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
+    memcpy(secret, tr.outputs[0], 16);
+    memcpy(secret + 16, tr.outputs[1], 16);
+    MurmurX25519 job;
+    job.begin(secret, reply + 34);
+    while (!job.done()) job.step();
+    TEST_ASSERT_TRUE(job.result(shared));
+    TEST_ASSERT_TRUE(holds(&tx, sizeof(tx), shared, 32));
+    tx.cancel();
+    TEST_ASSERT_FALSE(holds(&tx, sizeof(tx), secret, 32));
+    TEST_ASSERT_FALSE(holds(&tx, sizeof(tx), shared, 32));
+    TEST_ASSERT_FALSE(tx.retry(confirm));
+    drain(tx);
+    TEST_ASSERT_EQUAL(4, tr.count);
+    TEST_ASSERT_EQUAL(S::Send, tx.start(hello));
+}
+void test_expired_spare_stays_expired_across_wrap() {
+    Rng tr(10), rr(60);
+    S tx(true, master, Rng::fill, &tr), rx(false, master, Rng::fill, &rr);
+    uint8_t ha[N], hb[N], reply[N], confirm[N], out[N];
+    drain(rx);
+    rx.tick(1000);
+    startTx(tx, ha);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(ha, N, reply));
+    TEST_ASSERT_EQUAL(kConfirms, answer(tx, reply, confirm));
+    startTx(tx, hb);
+    TEST_ASSERT_EQUAL(S::Send, rx.receive(hb, N, reply));
+    rx.tick(6000);
+    rx.tick(UINT32_MAX);
+    rx.tick(1001);
+    TEST_ASSERT_EQUAL(S::Ignored, rx.receive(confirm, N, out));
+    TEST_ASSERT_FALSE(rx.active());
+}
 void test_ephemeral_secrets_erased() {
     Recorder tr{1}, rr{2};
     S tx{true, master, Recorder::fill, &tr}, rx{false, master, Recorder::fill, &rr};
@@ -1353,6 +1393,8 @@ int main() {
     RUN_TEST(test_entropy_failure_is_closed_and_preserves_active_session);
     RUN_TEST(test_stuck_rng_rejected);
     RUN_TEST(test_rng_repeating_a_key_pair_rejected);
+    RUN_TEST(test_cancel_erases_pending_values_and_allows_new_pair);
+    RUN_TEST(test_expired_spare_stays_expired_across_wrap);
     RUN_TEST(test_ephemeral_secrets_erased);
     RUN_TEST(test_hello_waits_for_the_rx_key_pair);
     RUN_TEST(test_confirmation_waits_for_the_shared_secret);

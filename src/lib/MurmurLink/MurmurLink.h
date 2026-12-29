@@ -69,7 +69,7 @@ public:
 #endif
 private:
     MurmurSession session_;
-    MurmurSessionFrames assembler_;
+    MurmurSessionAssembler assembler_;
     Install install_;
     Invalidate invalidate_;
     // A firmware is one end only. As a constant, this leaves the code of the other end out of it. That matters on the
@@ -86,7 +86,7 @@ private:
     bool noEntropy_ = false; // TX: the last start got no key pair; retry after 10 s
     bool waits_ = false; // TX: the key pair for the next HELLO is still being computed
     bool output_ = false; // a message goes out
-    uint8_t outgoing_[MurmurSessionFrames::WireSize] = {}, incoming_[8][6] = {}; // outgoing_: the packed message
+    uint8_t outgoing_[MurmurSessionAssembler::WireSize] = {}, incoming_[8][6] = {}; // outgoing_: the packed message
     uint8_t id_ = 0, cursor_ = 0, fragments_ = 10, head_ = 0, count_ = 0, sparse_ = 0;
     uint8_t pass_ = 0; // fragments left of the first pass
     uint8_t taken_ = 0; // parts of the RC data that had to give way to a frame last time
@@ -154,7 +154,7 @@ private:
     bool rests(uint8_t slot, bool many);
     __attribute__((always_inline)) void startPass(uint8_t fragments);
 
-    // Fragments that have come in, as in MurmurSessionFrames::got(): of the peer's message, and of ours.
+    // Fragments that have come in, as in MurmurSessionAssembler::got(): of the peer's message, and of ours.
     // Nothing vouches for what the peer says. So it counts for one round, and even then one frame in seven
     // takes all the fragments in turn: none of them is held back for good.
     uint16_t got_ = 0, peerGot_ = 0;
@@ -172,14 +172,14 @@ private:
     __attribute__((always_inline)) bool nextFrame(uint8_t frame[6], bool again);
     bool asks() const { return !ready_ || asking_ || wrongKeys_; } // RX
     bool confirms() const { return output_ && (outgoing_[1] == 3 || outgoing_[1] == 5); } // TX: CONFIRM or GRANT
-    void pollTx(uint32_t now);
+    bool pollTx(uint32_t now);
     void pollRx(uint32_t now);
     void call(uint32_t now, uint16_t to, bool renew);
     void offer(uint32_t count);
     void publish(const uint8_t message[MurmurSession::MessageSize]);
     uint16_t ids_[4] = {}; // of our latest messages: twelve bits of the tag, then the transfer ID (0: none)
     uint8_t nextId_ = 0; // the oldest of them
-    uint8_t transferId(const uint8_t wire[MurmurSessionFrames::WireSize]);
+    uint8_t transferId(const uint8_t wire[MurmurSessionAssembler::WireSize]);
     void finished(uint32_t now, bool newUplink);
     void apply(uint8_t result, const uint8_t out[MurmurSession::MessageSize], uint32_t now);
 

@@ -15,10 +15,22 @@ static void txInstall(const uint8_t *u, const uint8_t *d, uint32_t) {
 static void rxInstall(const uint8_t *u, const uint8_t *d, uint32_t) { ++rxInstalls; rxKeyed = true; if (u) memcpy(rxUp,u,16); memcpy(rxDown,d,16); }
 static void txInvalidate() { ++txInvalidations; txKeyed = false; }
 static void rxInvalidate() { ++rxInvalidations; rxKeyed = false; }
-struct Random { uint32_t count; bool fail = false; unsigned failed = 0; explicit Random(uint32_t n) : count(n) {} };
+struct Random {
+    MurmurLink *interruptTarget = nullptr;
+    bool restoreDownlink = false;
+    uint32_t count;
+    bool fail = false;
+    unsigned failed = 0;
+    explicit Random(uint32_t n) : count(n) {}
+};
 static bool randomBytes(void *ctx, uint8_t out[16]) {
     auto &r = *static_cast<Random *>(ctx);
     if (r.fail) { ++r.failed; return false; }
+    if (r.interruptTarget) {
+        if (r.restoreDownlink) r.interruptTarget->authenticated();
+        else r.interruptTarget->requestRestart();
+        r.interruptTarget = nullptr;
+    }
     ++r.count;
     memset(out, 0x55, 16);
     for (unsigned i=0; i<4; ++i) out[i] = r.count >> (i*8);
@@ -396,7 +408,7 @@ void test_overflow_and_malformed_frames_are_bounded() {
     for (unsigned i=0;i<20;++i) p.step();
     p.connect(true);
     TEST_ASSERT_EQUAL(1,rxInstalls);
-    TEST_ASSERT_LESS_OR_EQUAL(1288,sizeof(MurmurLink));
+    TEST_ASSERT_LESS_OR_EQUAL(1224,sizeof(MurmurLink));
 }
 void test_counter_exhaustion_requests_fresh_session() {
     Pair p; p.connect();
@@ -489,7 +501,8 @@ void test_sliced_key_exchange_pairs_and_rekeys() {
 // The TX calls the RX, the RX answers, and the TX's GRANT does not reach it. Only
 // idle envelopes follow (forged ones, here), so the TX starts over: it drops that
 // exchange and computes a new key pair, about 300 polls at this work rate.
-static void restartProbeAfterConfirm(Pair &p) {
+enum class DuringProbe { Normal, RepeatPair, Restart, Authenticate };
+static void restartProbeAfterConfirm(Pair &p, DuringProbe event = DuringProbe::Normal) {
     p.connect();
     p.tx->setWorkPerPoll(10);
     for (unsigned i=0;i<400;++i) p.step(); // the TX's next key pair, computed ahead
@@ -507,7 +520,67 @@ static void restartProbeAfterConfirm(Pair &p) {
         if (p.rx->takeFrame(f)) p.tx->receive(f);
     }
     TEST_ASSERT_TRUE(confirm);
+    if (event == DuringProbe::RepeatPair) p.a.count = 100; // repeat the installed pair, detected after sliced work
+    if (event == DuringProbe::Restart || event == DuringProbe::Authenticate) {
+        p.a.interruptTarget = p.tx.get();
+        p.a.restoreDownlink = event == DuringProbe::Authenticate;
+    }
     for (unsigned i=0;i<4;++i) { uint8_t f[6]; p.tx->receive(idle); p.tx->poll(p.time += 10); p.tx->takeFrame(f); }
+    TEST_ASSERT_NULL(p.a.interruptTarget);
+}
+void test_sliced_failure_backs_off_during_probe_and_restart() {
+    Pair p; restartProbeAfterConfirm(p, DuringProbe::RepeatPair);
+    TEST_ASSERT_TRUE(p.tx->busy());
+    for (unsigned i=0; i<1500; ++i) p.tx->poll(++p.time);
+    TEST_ASSERT_EQUAL(102, p.a.count); // one attempt
+    TEST_ASSERT_TRUE(txKeyed && p.tx->ready());
+    TEST_ASSERT_FALSE(p.tx->busy()); // the telemetry ratio is as before
+    p.a.count = 100;
+    p.tx->requestRestart();
+    for (unsigned i=0; i<1500; ++i) p.tx->poll(++p.time);
+    TEST_ASSERT_FALSE(txKeyed);
+    TEST_ASSERT_EQUAL(102, p.a.count);
+    p.time += 10000;
+    p.connect();
+}
+// Interrupts go on while the TX draws a new key pair. The next poll sees what they have left.
+void test_restart_during_probe_random_draw() {
+    Pair p; restartProbeAfterConfirm(p, DuringProbe::Restart);
+    TEST_ASSERT_FALSE(p.tx->ready());
+    p.tx->poll(++p.time);
+    TEST_ASSERT_FALSE(txKeyed);
+    TEST_ASSERT_EQUAL(2, txInvalidations);
+    p.connect();
+    TEST_ASSERT_EQUAL(2, txInvalidations);
+}
+void test_downlink_during_probe_random_draw() {
+    Pair p; restartProbeAfterConfirm(p, DuringProbe::Authenticate);
+    p.tx->poll(++p.time);
+    TEST_ASSERT_TRUE(txKeyed && p.tx->ready());
+    TEST_ASSERT_FALSE(p.tx->busy());
+    TEST_ASSERT_EQUAL(1, txInvalidations);
+    uint8_t f[6];
+    TEST_ASSERT_FALSE(p.tx->takeFrame(f));
+}
+void test_cancelled_probe_allows_precomputation() {
+    Pair p; p.connect();
+    p.tx->setWorkPerPoll(10);
+    for (unsigned i=0; i<400; ++i) p.step();
+    p.tx->poll(p.time);
+    const uint8_t idle[6] = {15,1};
+    p.tx->receive(idle);
+    p.tx->poll(p.time += 1100);
+    TEST_ASSERT_FALSE(p.tx->ready());
+    for (unsigned i=0; i<400; ++i) {
+        p.tx->authenticated();
+        p.tx->poll(++p.time);
+    }
+    TEST_ASSERT_TRUE(p.tx->ready() && txKeyed);
+    p.tx->requestRestart();
+    p.tx->poll(++p.time);
+    uint8_t frame[6] = {15};
+    for (unsigned i=0; i<3 && (frame[0] & 15) == 15; ++i) TEST_ASSERT_TRUE(p.tx->takeFrame(frame));
+    TEST_ASSERT_NOT_EQUAL(15, frame[0] & 15); // the new HELLO, at once
 }
 // While the new key pair is computed, the TX must not keep sending the GRANT of the
 // exchange it dropped: a live RX that completed it would take a telemetry key that the
@@ -1684,6 +1757,10 @@ int main() {
     RUN_TEST(test_periodic_frame_loss_does_not_starve_same_fragment);
     RUN_TEST(test_restart_during_sliced_start);
     RUN_TEST(test_sliced_key_exchange_pairs_and_rekeys);
+    RUN_TEST(test_sliced_failure_backs_off_during_probe_and_restart);
+    RUN_TEST(test_restart_during_probe_random_draw);
+    RUN_TEST(test_downlink_during_probe_random_draw);
+    RUN_TEST(test_cancelled_probe_allows_precomputation);
     RUN_TEST(test_restarted_probe_stops_sending_dropped_exchange);
     RUN_TEST(test_good_downlink_during_pair_wait_ends_probe);
     RUN_TEST(test_late_reply_finishes_before_retry);

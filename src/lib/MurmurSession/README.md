@@ -274,7 +274,8 @@ state with every output (see Boot entropy).
   switch had to give way to a frame the last time. An exchange beside a running session
   ends when the called RX is not heard for two seconds, ten seconds after its last
   progress, or when the RX that has the telemetry was the one called and its telemetry
-  is back.
+  is back. That erases the exchange's temporary secrets, outside the radio lock, and
+  allows a new pair to be computed ahead of time.
 - Four idle envelopes in a row after the TX sent CONFIRM or GRANT mean the RX lost
   the exchange (rebooted before that message arrived), so the TX starts over at once.
   A live RX repeats REPLY or READY, and any of its fragments resets that run. Whole
@@ -286,7 +287,13 @@ state with every output (see Boot entropy).
   persistent-master-key data fallback exists.
 - Every loop gives pending X25519 work about 0.2 ms. The TX sends a HELLO once its key
   pair is computed, and the answer to a REPLY once the shared secret is. RC goes on
-  meanwhile for the RXs that have its key.
+  meanwhile for the RXs that have its key. If a sliced start fails during background
+  work, the TX waits ten seconds before retrying, just as it does for an immediate
+  entropy failure, and the active session stays available.
+- RX keeps a displaced exchange for up to five seconds from its original
+  timestamp. Once the loop observes expiry, a clock rollover cannot make
+  that spare exchange eligible again. The link uses the receive-only
+  assembler because its radio mailbox already holds the outgoing message.
 - RX repeats REPLY as long as fragments of the TX come in, and READY until four valid
   packets in a row prove that the TX received it. It stops after five seconds without
   such fragments or packets. Repeated confirmations never reinstall keys. HELLO replies
@@ -528,8 +535,9 @@ abandoned exchange, sliced work in the session and the link adapter, and a scan
 of both session objects after activation for any eight bytes in a row of the
 ephemeral or shared secrets. Link adapter tests cover a probe that starts over
 while its key pair is computed, a REPLY that crosses the retry deadline,
-an incomplete REPLY and an explicit restart during that wait, and a TX with up to
-three RXs through random restarts and signal losses. CI additionally runs AddressSanitizer
+an incomplete REPLY and an explicit restart during that wait, interrupted starts,
+delayed entropy failures and probe cancellation, and a TX with up to three RXs
+through random restarts and signal losses. CI additionally runs AddressSanitizer
 and UndefinedBehaviorSanitizer on the core and recovery adapter. The separate
 `test_murmur_ota` suite drives the production CRC/AEAD and session mailbox hooks.
 
