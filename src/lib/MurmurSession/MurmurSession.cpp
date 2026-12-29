@@ -243,6 +243,7 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
         const uint32_t to = getReceiver(transcript + 16);
         if (!zero(transcript + 16, 12) || (to && to != receiver())) return Ignored;
         if (active_ && equal(transcript, completed_, 16)) return Ignored;
+        called_ = to;
         if (phase_ == ReplySent && equal(transcript, pending_, 16)) {
             message(Reply, pending_, out);
             return Send;

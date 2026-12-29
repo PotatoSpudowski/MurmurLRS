@@ -39,6 +39,7 @@ public:
     void meet() { met_ = true; } // RX: a GRANT was for another one
     bool met() const { return met_; } // RX: there is another one
     uint16_t receiver() const { return receiver_; } // RX: own short ID, 0 for none
+    bool called() const { return called_; } // RX: the HELLO that it has answered last was for this RX alone
     uint8_t receive(const uint8_t *message, size_t length, uint8_t out[MessageSize]);
     // For a message from MurmurSessionFrames: fills the transcript bytes the
     // wire omits (the receiver's own challenges) before the usual checks.
@@ -91,7 +92,7 @@ private:
     uint8_t grant_[GrantSize];
     uint32_t count_ = 0;
     uint8_t flags_ = 0;
-    bool renew_ = true, met_ = false;
+    bool renew_ = true, met_ = false, called_ = false;
     Type confirm_ = Confirm; // TX: or Grant, for this exchange
     void derive(const char *domain, size_t length, uint8_t key[16]) const;
 
