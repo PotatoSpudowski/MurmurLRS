@@ -651,12 +651,12 @@ void test_late_reply_finishes_before_retry() {
 static unsigned starts(const Pair &p) { return (p.a.count - 100) / 2; }
 // At 25 Hz the receiver locks late. Its first REPLY spans 9.56 to
 // 10.36 seconds, with six fragments delivered before the normal retry.
-static void replyAcrossRetry(Pair &p, unsigned fragments) {
+static void replyAcrossRetry(Pair &p, unsigned fragments, unsigned first = 9560) {
     for (; p.time <= 10000; ++p.time) {
         p.tx->poll(p.time); p.rx->poll(p.time);
         uint8_t f[6];
         if (p.time >= 8800 && p.time % 80 == 0 && p.tx->takeFrame(f)) p.rx->receive(f);
-        if (p.time >= 9560 && p.time % 80 == 40 && p.rx->takeFrame(f) && fragments) {
+        if (p.time >= first && p.time % 80 == 40 && p.rx->takeFrame(f) && fragments) {
             p.tx->receive(f);
             --fragments;
         }
@@ -684,10 +684,44 @@ void test_partial_reply_cannot_keep_deferring_retry() {
     TEST_ASSERT_EQUAL(2,starts(p));
     TEST_ASSERT_EQUAL(0,txInstalls);
 }
+// The TX hears a REPLY from this time on, beginning with any fragment, because the ones before are lost. The RX leaves
+// out what the TX has, so it still takes eleven slots.
+static void checkLateReply(unsigned first, unsigned rotation) {
+    Pair p;
+    for (; p.time <= 10440; ++p.time) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.time >= first - 1640 && (p.time - first + 1640) % 80 == 0 && p.tx->takeFrame(f)) p.rx->receive(f);
+        if (p.time < first - rotation * 80 || (p.time - first + 800) % 80) continue;
+        TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+        if (p.time == first) TEST_ASSERT_EQUAL(rotation,f[0] & 15);
+        for (unsigned copies=0; copies<2 && p.time >= first; ++copies) p.tx->receive(f);
+    }
+    TEST_ASSERT_EQUAL(1,starts(p));
+    p.connect();
+    TEST_ASSERT_EQUAL(1,starts(p));
+    TEST_ASSERT_EQUAL(1,rxInstalls);
+}
+void test_late_reply_rotation_duplicates_and_slot_boundaries() {
+    for (unsigned rotation=0; rotation<11; ++rotation) checkLateReply(9560,rotation);
+    checkLateReply(9480,0);
+    checkLateReply(9630,0); // five fragments before the retry
+    checkLateReply(9639,0); // the last one waits for the poll at 10440 ms
+}
+void test_missed_slot_ends_grace() {
+    Pair p; replyAcrossRetry(p,6);
+    p.tx->poll(10050); // the last fragment came in at 9961
+    TEST_ASSERT_EQUAL(1,starts(p));
+    p.tx->poll(10052);
+    TEST_ASSERT_EQUAL(2,starts(p));
+}
 void test_short_reply_prefix_does_not_delay_retry() {
     Pair p; replyAcrossRetry(p,5);
     p.tx->poll(10001);
     TEST_ASSERT_EQUAL(2,starts(p));
+    Pair q; replyAcrossRetry(q,4,9720); // still coming in, but the other seven take until 10520
+    q.tx->poll(10001);
+    TEST_ASSERT_EQUAL(2,starts(q));
 }
 void test_restart_preempts_late_reply() {
     Pair p; replyAcrossRetry(p,6);
@@ -958,6 +992,45 @@ void test_reply_to_an_earlier_hello_is_no_news() {
         TEST_ASSERT_NOT_EQUAL(old[0] >> 4,f[0] >> 4);
         p.tx->receive(f); p.tx->poll(p.time);
         sentBy(*p.tx,20,&envelopes); TEST_ASSERT_EQUAL(10,envelopes);
+    }
+}
+// What came in much earlier counts as well. Here only one fragment is missing, and the RX is in its second pass.
+void test_late_reply_pass2_hole_fill_finishes_same_exchange() {
+    Hello p;
+    p.time = 9000;
+    p.hears(Hello::kAll); p.rx->poll(p.time);
+    uint8_t reply[11][6];
+    for (auto &f : reply) TEST_ASSERT_TRUE(p.rx->takeFrame(f));
+    for (unsigned i=0; i<11; ++i) if (i != 3) { p.tx->receive(reply[i]); p.tx->poll(p.time); }
+    p.tx->receive(reply[1]); p.tx->poll(9980);
+    p.tx->receive(reply[3]); p.tx->poll(10060);
+    p.time = 10070; p.connect();
+    TEST_ASSERT_EQUAL(1,starts(p));
+}
+// A REPLY that was whole and wrong comes in once more. The TX doesn't wait for that one, but it does for another one.
+void test_rejected_reply_does_not_extend_retry() {
+    for (unsigned other=0; other<2; ++other) {
+        Pair p; p.connect(); p.bootRx();
+        while (starts(p) < 2) p.step(); // the TX calls it by its ID
+        const uint32_t start = p.time;
+        uint8_t f[6], reply[11][6];
+        for (unsigned got=0; got!=0x7FF; p.time += 10) { // the TX doesn't hear it yet
+            TEST_ASSERT_LESS_THAN(1000,p.time - start);
+            p.tx->poll(p.time); p.rx->poll(p.time);
+            if (p.tx->takeFrame(f)) p.rx->receive(f);
+            if (p.rx->takeFrame(f)) { memcpy(reply[f[0] & 15],f,6); got |= 1 << (f[0] & 15); }
+        }
+        reply[1][3] ^= 1;
+        for (unsigned i=0; i<8; ++i) { p.tx->receive(reply[0]); p.tx->poll(start + 1500 + i * 1000); }
+        for (unsigned i=1; i<11; ++i) { p.tx->receive(reply[i]); p.tx->poll(start + 9000); }
+        for (unsigned i=0; i<6; ++i) {
+            reply[i][0] ^= other << 4;
+            p.tx->receive(reply[i]); p.tx->poll(start + 9560 + i * 80);
+        }
+        p.tx->poll(start + 10020);
+        bool calls = false;
+        for (unsigned i=0; i<4; ++i) if (p.tx->takeFrame(f) && f[0] != 15) calls = true;
+        TEST_ASSERT_EQUAL(other,calls);
     }
 }
 // A HELLO that is whole, but not right, is needed once more, all of it. The RX can't tell it from one for another
@@ -1766,6 +1839,10 @@ int main() {
     RUN_TEST(test_late_reply_finishes_before_retry);
     RUN_TEST(test_reply_crossing_retry_finishes_same_exchange);
     RUN_TEST(test_partial_reply_cannot_keep_deferring_retry);
+    RUN_TEST(test_late_reply_rotation_duplicates_and_slot_boundaries);
+    RUN_TEST(test_missed_slot_ends_grace);
+    RUN_TEST(test_late_reply_pass2_hole_fill_finishes_same_exchange);
+    RUN_TEST(test_rejected_reply_does_not_extend_retry);
     RUN_TEST(test_short_reply_prefix_does_not_delay_retry);
     RUN_TEST(test_restart_preempts_late_reply);
     RUN_TEST(test_stray_message_after_confirm_does_not_restart_probe);

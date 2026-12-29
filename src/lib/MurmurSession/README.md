@@ -261,11 +261,13 @@ state with every output (see Boot entropy).
   HMAC/HKDF runs outside the shared critical section. Key publication, counters,
   and mailboxes use an ESP32 critical section or a saved ESP8266 interrupt state.
 - TX starts at boot and sends a new HELLO for any RX every ten seconds until an
-  attempt completes. If the first six fragments of one REPLY arrive in order in the
-  last half second, the TX waits up to another 440 ms for the rest. At 25 Hz with 1:2
-  telemetry, the remaining five fragments need 400 ms. This wait cannot repeat within
-  an attempt. A partial message never authenticates the peer or installs keys. An
-  explicit restart still takes priority. A whole REPLY starts the ten seconds again.
+  attempt completes. A REPLY that is coming in at that moment may still finish, if it
+  can do so within another 440 ms. At 25 Hz with 1:2 telemetry a fragment comes every
+  80 ms. The RX leaves out the ones that the TX has, so the TX counts the others, no
+  matter which one came first. The first slot without a fragment ends the wait. A REPLY
+  that was whole before, used or not, earns no time. A partial message never
+  authenticates the peer or installs keys. An explicit restart still takes priority. A
+  whole REPLY starts the ten seconds again.
 - Losing the downlink does not end a session: like stock ELRS, the TX keeps sending
   RC. An RX without good keys, e.g. after a reboot, sends idle envelopes, and the TX
   starts an exchange with that RX. It keeps its current key meanwhile and sends RC in
@@ -534,7 +536,8 @@ and other confirmations during that wait, a replayed HELLO and CONFIRM of an
 abandoned exchange, sliced work in the session and the link adapter, and a scan
 of both session objects after activation for any eight bytes in a row of the
 ephemeral or shared secrets. Link adapter tests cover a probe that starts over
-while its key pair is computed, a REPLY that crosses the retry deadline,
+while its key pair is computed, a REPLY that crosses the retry deadline, beginning
+with any fragment, twice in each slot, with a missed slot or after a rejected one,
 an incomplete REPLY and an explicit restart during that wait, interrupted starts,
 delayed entropy failures and probe cancellation, and a TX with up to three RXs
 through random restarts and signal losses. CI additionally runs AddressSanitizer

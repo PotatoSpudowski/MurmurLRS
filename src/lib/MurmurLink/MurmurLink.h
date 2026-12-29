@@ -125,7 +125,8 @@ private:
     // kRetry: from the last message of an exchange on, like the retry of a start without a challenge
     static constexpr uint32_t kRetry = 10000, kCallTimeout = 2000, kPause = 1000, kKeepTelemetry = 6000,
                               kRecent = 60000;
-    uint8_t lateReply_ = 0; // next expected fragment (ID and index) of a REPLY that begins just before the retry, else 0
+    uint32_t lastFragment_ = 0;
+    uint8_t whole_ = 16; // ID of a message that was whole already: its fragments don't put off the retry. 16: none
     bool retryIsDue(uint32_t now) const;
     bool paused_ = false; // after a call without an answer
     uint32_t pausedAt_ = 0;

@@ -248,11 +248,15 @@ bool ICACHE_RAM_ATTR MurmurLink::rests(uint8_t slot, bool many)
     return rest_;
 }
 
-// At 25 Hz with 1:2 telemetry the last five REPLY fragments need 400 ms. Allow one extra slot for polling.
+// A REPLY that is coming in may still finish, if it can do that within 440 ms. The RX leaves out the fragments that we
+// have, and each of the others needs a slot: 80 ms at 25 Hz with 1:2 telemetry. The first slot without one ends it.
 bool MurmurLink::retryIsDue(uint32_t now) const
 {
-    const uint32_t age = now - lastStart_;
-    return age >= kRetry && (age >= kRetry + 440 || (lateReply_ & 15) < 6);
+    if (now - lastStart_ < kRetry) return false;
+    const uint16_t got = got_;
+    if (!got || got >> 12 == whole_ || now - lastFragment_ > 90) return true;
+    const uint32_t missing = 11 - __builtin_popcount(got & 0xFFF);
+    return lastFragment_ - lastStart_ + missing * 80 > kRetry + 440;
 }
 
 // Under the lock. Returns true if it has ended a call.
@@ -305,7 +309,7 @@ void MurmurLink::call(uint32_t now, uint16_t to, bool renew)
         stranger_ = 16;
         if (renew) { ready_ = shared_ = others_ = offered_ = sharing_ = false; mine_ = 0; invalidate_(); }
     }
-    lateReply_ = 0;
+    whole_ = 16;
     assembler_.clear(); // no part of an older message can belong to the answer, but it may have the same ID
     uint8_t out[MurmurSession::MessageSize];
     const uint8_t result = session_.start(out, to);
@@ -396,18 +400,9 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
         memcpy(frame, incoming_[head_], 6);
         head_ = (head_ + 1) % 8;
         --count_;
-        // Only a consecutive prefix of one REPLY begun in the final half
-        // second qualifies. Old fragments in the assembler cannot extend it.
-        if (tx_ && output_ && outgoing_[1] == 1 && now - lastStart_ >= kRetry - 500) {
-            if ((frame[0] & 15) == 0 && frame[1] == outgoing_[0] && frame[2] == 2)
-                lateReply_ = frame[0] + 1;
-            else if (lateReply_ && frame[0] == lateReply_)
-                ++lateReply_;
-            else
-                lateReply_ = 0;
-        }
     }
     const bool whole = assembler_.receive(frame, 6, message);
+    lastFragment_ = now;
     {
         MurmurLock lock;
         got_ = assembler_.got();
@@ -418,7 +413,7 @@ MurmurLink::Heard MurmurLink::poll(uint32_t now, uint32_t count)
     // Our REPLY goes on while the TX is still at it. At a slow rate its answer can take longer than 5 s.
     if (!tx_ && outgoing_[1] == 2 && (whole || assembler_.fits())) lastHeard_ = now;
     if (!whole) return assembler_.fits() ? Fragment : Nothing;
-    lateReply_ = 0;
+    whole_ = frame[0] >> 4;
     const bool reply = tx_ && message[1] == 2; // 2: REPLY
     const uint32_t from = MurmurSession::sender(message); // of a REPLY
     {
