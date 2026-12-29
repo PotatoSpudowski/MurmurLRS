@@ -157,6 +157,7 @@ private:
     // Nothing vouches for what the peer says. So it counts for one round, and even then one frame in seven
     // takes all the fragments in turn: none of them is held back for good.
     uint16_t got_ = 0, peerGot_ = 0;
+    uint16_t sent_ = 0; // fragments of our message that have gone out
     uint8_t skip_ = 0; // for so many more frames, leave out what the peer has
     uint8_t turn_ = 0; // frames since the last one in turn, plus eight times the next fragment in turn
     bool hinted_ = false; // the last slot said what has come in

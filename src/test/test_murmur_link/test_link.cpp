@@ -931,6 +931,22 @@ void test_wrong_envelopes_hold_nothing_back() {
         p.step();
     }
 }
+// The peer can't have what has never gone out. When it says so, it has that fragment from an older message with the same
+// ID, or from noise. Then this one is needed, too.
+void test_reported_fragments_that_never_went_out() {
+    Pair p;
+    for (unsigned n=0; n<50; ++n) {
+        p.tx->requestRestart(); // a new HELLO
+        for (int k=0; k<3; ++k) p.tx->poll(p.time);
+        uint8_t f[6];
+        TEST_ASSERT_TRUE(p.tx->takeFrame(f));
+        const uint16_t got = Hello::kAll & ~(1 << (f[0] + 5) % 10);
+        const uint8_t report[6] = {15,0,0,0,(uint8_t)((f[0] & 0xF0) | got >> 8),(uint8_t)got};
+        unsigned sent = 1 << (f[0] & 15);
+        for (unsigned i=1; i<Hello::kLength; ++i) { p.tx->receive(report); sent |= sentBy(*p.tx,1); }
+        TEST_ASSERT_EQUAL(Hello::kAll,sent);
+    }
+}
 // The peer may still have fragments of our last messages. A new one with the same ID would get mixed up with them, so it
 // takes another ID. One that goes out again keeps its own, because then those fragments are good.
 void test_messages_in_a_row_have_different_ids() {
@@ -1652,6 +1668,7 @@ int main() {
     RUN_TEST(test_reply_to_an_earlier_hello_is_no_news);
     RUN_TEST(test_wrong_message_is_asked_for_as_a_whole);
     RUN_TEST(test_wrong_envelopes_hold_nothing_back);
+    RUN_TEST(test_reported_fragments_that_never_went_out);
     RUN_TEST(test_messages_in_a_row_have_different_ids);
     RUN_TEST(test_rx_with_old_keys_tells_what_is_missing);
     RUN_TEST(test_probe_tells_what_is_missing);

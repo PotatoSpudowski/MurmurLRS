@@ -58,7 +58,7 @@ void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
         pass_ = fragments;
         idleRun_ = strays_ = 0;
         if (got_) oldReply_ = got_ >> 12;
-        got_ = peerGot_ = 0;
+        got_ = peerGot_ = sent_ = 0;
         skip_ = 0;
         // The TX has heard us and calls no other RX, so none answers at the same time: no rests for this REPLY at first
         if (!tx_ && message[1] == 2 && session_.called()) { vain_ = 0; rest_ = false; }
@@ -119,7 +119,8 @@ void MURMUR_HANDSHAKE_ATTR MurmurLink::peerHas(const uint8_t frame[6])
 {
     const uint16_t got = frame[4] << 8 | frame[5];
     if (got >> 12 != id_ || (got & 0xFFF) >= (1u << fragments_) - 1) return;
-    peerGot_ = got;
+    // What we haven't sent yet is from an older message with this ID, or from noise. So it is wrong there.
+    peerGot_ = got & sent_;
     skip_ = fragments_;
 }
 
@@ -169,6 +170,7 @@ inline bool MurmurLink::nextFrame(uint8_t frame[6], bool again)
     } while (there && turn_ % 8 < 7 && --tries);
     if (there) index = turn_++ / 8 % fragments_;
     if (skip_) --skip_;
+    sent_ |= 1 << index;
     if (pass_) --pass_;
     frame[0] = (id_ << 4) | index;
     memcpy(frame + 1, outgoing_ + index * 5, 5);

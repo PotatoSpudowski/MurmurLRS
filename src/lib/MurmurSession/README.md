@@ -249,6 +249,8 @@ state with every output (see Boot entropy).
   envelope: the transfer ID in the upper four bits, then one bit per fragment. An
   RX that asks for keys sends it in every telemetry slot until it answers. A TX that
   gets a REPLY takes every other frame of its HELLO.
+  A fragment that has never gone out goes out anyway: if the other end has it, it is
+  from noise or from an older message with the same ID.
   Nothing vouches for an envelope. So it counts for one round of fragments only,
   and even then one frame in seven takes all of them in turn. A wrong envelope
   costs a round, but it can't hold a fragment back.
