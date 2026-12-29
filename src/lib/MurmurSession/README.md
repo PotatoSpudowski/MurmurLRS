@@ -241,9 +241,12 @@ some slots are free for it. Both ends know which, without a message:
 
 | | Free slots | Telemetry ratio |
 | --- | --- | --- |
-| One RX | the one after a SYNC; also after an envelope if none was free for a second | as set. One step faster while the last two slots brought nothing, if it is slower than 1:16 |
+| One RX | the next odd one after a SYNC; also after an envelope if none was free for a second | as set. One step faster while the last two slots brought nothing, if it is slower than 1:16 |
 | More than one RX | every other one | one step faster than set, at least 1:16 |
 | Thirty seconds after the TX's first exchange | every other one | one step faster than set, at least 1:8 |
+
+Only slots with an odd number are ever free (packet count divided by the ratio). In regions with few
+channels a SYNC comes before every telemetry slot, and the RX with the telemetry keeps the others.
 
 The third line is for the other RXs that need the new key. One that was connected first has to
 notice that the TX has restarted, and the TX may hear it badly. The line doesn't apply if the first

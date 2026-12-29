@@ -31,8 +31,8 @@ public:
     void ICACHE_RAM_ATTR requestRestart();
     // The envelope for a slot with nothing to send. From an RX it asks for an exchange.
     void ICACHE_RAM_ATTR idleFrame(uint8_t frame[6]) const;
-    // RX: a SYNC came in, TX: one goes out. The next telemetry slot is for an RX without keys, so that it can
-    // ask for them right after the SYNC that it has waited for, also when another RX has the telemetry.
+    // RX: a SYNC came in, TX: one goes out. The next odd telemetry slot is for an RX without keys, so that it can
+    // ask for them after the SYNC that it has waited for, also when another RX has the telemetry.
     void ICACHE_RAM_ATTR sync();
     bool ICACHE_RAM_ATTR sendsData() const; // the peer can read our packets
     // Once per telemetry slot. RX: whether it is ours. TX: whether the RX with the telemetry has to send.
@@ -63,7 +63,7 @@ private:
     bool heard_ = false; // since the last poll: TX: the RX in the exchange, RX: the TX
     uint32_t mine_ = 0; // the tag of our telemetry key (TX: of the one that it reads)
     uint8_t stranger_ = 16; // the transfer ID of a message that is not for us (16: none)
-    bool free_ = false; // the next telemetry slot
+    bool free_ = false; // the next odd telemetry slot
     bool wasFree_ = false; // since the last poll
     uint32_t now_ = 0, lastFree_ = 0;
     // An envelope of the TX has the same effect as a SYNC, if SYNCs are rare at this packet rate

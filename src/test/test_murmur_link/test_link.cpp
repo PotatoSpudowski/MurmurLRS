@@ -613,7 +613,7 @@ struct Air {
     }
     static void invalidate() { at->keyed = false; }
     End e[4]; // 0: the TX
-    uint32_t slot = 0, lastSync = 0;
+    uint32_t slot = 0, lastSync = 0, syncs = 160;
     unsigned rc = 0, fragments = 0, envelopes = 0; // uplink slots
     bool wide = false; // the switches take turns by the slot, as in Wide mode
     static uint8_t carries(uint8_t nonce) { return ((nonce & 7) + (nonce >> 3 & 1)) % 8; }
@@ -639,7 +639,7 @@ struct Air {
         const uint8_t number = nonce / ratio; // of a telemetry slot
         uint8_t f[6], from[6]; int loudest = 0; bool data = false;
         if (nonce % ratio) { // the TX sends
-            const bool sync = e[0].link && slot - lastSync >= 160;
+            const bool sync = e[0].link && slot - lastSync >= syncs;
             bool session = false;
             if (sync) { lastSync = slot; e[0].link->sync(); }
             else if (e[0].link) {
@@ -885,18 +885,30 @@ void test_free_slot_after_sync_and_envelope() {
     uint8_t f[6];
     for (int k = 0; k < 2; ++k) {
         MurmurLink &link = k ? *p.rx : *p.tx;
-        TEST_ASSERT_TRUE(link.useSlot(0));
+        link.useSlot(1); TEST_ASSERT_TRUE(link.useSlot(1));
         link.sync();
-        TEST_ASSERT_FALSE(link.useSlot(0));
-        TEST_ASSERT_TRUE(link.useSlot(0));
+        TEST_ASSERT_TRUE(link.useSlot(2)); // only odd ones are free
+        TEST_ASSERT_FALSE(link.useSlot(3));
+        TEST_ASSERT_TRUE(link.useSlot(5));
     }
     for (unsigned i=0; !p.tx->takeFrame(f); ++i, p.time += 10) { TEST_ASSERT_LESS_THAN(102,i); p.tx->poll(p.time); p.rx->poll(p.time); }
     TEST_ASSERT_EQUAL(15,f[0]); // an envelope
     p.rx->receive(f);
-    TEST_ASSERT_FALSE(p.tx->useSlot(0)); TEST_ASSERT_FALSE(p.rx->useSlot(0));
-    TEST_ASSERT_TRUE(p.tx->useSlot(0)); TEST_ASSERT_TRUE(p.rx->useSlot(0));
+    TEST_ASSERT_FALSE(p.tx->useSlot(1)); TEST_ASSERT_FALSE(p.rx->useSlot(1));
+    TEST_ASSERT_TRUE(p.tx->useSlot(3)); TEST_ASSERT_TRUE(p.rx->useSlot(3));
     p.rx->poll(p.time); p.rx->receive(f); // another one at once changes nothing
-    TEST_ASSERT_TRUE(p.rx->useSlot(0));
+    TEST_ASSERT_TRUE(p.rx->useSlot(5));
+}
+// In regions with few channels a SYNC comes before every telemetry slot. The RX with the telemetry keeps every other
+// one, also when some SYNCs get lost, and another RX still gets the sticks.
+void test_telemetry_with_frequent_syncs() {
+    for (double loss : {0., .3}) {
+        Air air; air.syncs = 16; air.until(3); air.wait(35);
+        air.loss = loss; air.fresh(); air.wait(40);
+        TEST_ASSERT_GREATER_THAN(loss ? 30 : 60,air.e[1].telemetry); // of 125 slots
+        air.on(2);
+        TEST_ASSERT_LESS_THAN(5,air.until(10));
+    }
 }
 // As soon as more than one RX has the key, every other telemetry slot is free, and there are more of them. So an RX that
 // restarts finds enough slots to ask in, and the one with the telemetry has at least as many as before.
@@ -1140,6 +1152,7 @@ int main() {
     RUN_TEST(test_free_slots_after_a_start);
     RUN_TEST(test_new_key_only_for_the_only_receiver);
     RUN_TEST(test_free_slot_after_sync_and_envelope);
+    RUN_TEST(test_telemetry_with_frequent_syncs);
     RUN_TEST(test_call_without_an_answer_ends);
     RUN_TEST(test_all_switches_get_through_during_a_call);
     RUN_TEST(test_receiver_that_is_not_called_makes_room);

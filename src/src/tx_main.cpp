@@ -457,7 +457,7 @@ expresslrs_tlm_ratio_e ICACHE_RAM_ATTR UpdateTlmRatioEffective()
       retVal = std::max(MurmurHasJustStarted() ? TLM_RATIO_1_8 : TLM_RATIO_1_16, (expresslrs_tlm_ratio_e)(retVal + 1));
   }
   // With one receiver there are twice as many slots when nothing came in the last two. Then there are more SYNCs, too,
-  // and the slot after a SYNC is free.
+  // and each one frees a slot.
   else if (retVal < TLM_RATIO_1_16 && SyncPacketLastSent - LastTLMpacketRecv_Ms >
            2U * usualTlmDenom * ExpressLRS_currAirRate_Modparams->interval / 1000U)
     retVal = (expresslrs_tlm_ratio_e)(retVal + 1);
@@ -696,8 +696,11 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
   // not during a telemetry boost: the next SYNC ends it, and at 1:2 a lost link is noticed soon.
   // The same goes for one that we don't hear, because another receiver has the telemetry.
   const bool company = MurmurCompany();
+  // Nothing comes in a slot that is free for other receivers, so it doesn't count. It is free because of a SYNC, and
+  // another SYNC for it would free the next one.
+  const uint32_t spare = murmurSlotIsFree ? ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval / 1000U : 0;
   if (syncTelemBoostState == stbIdle && (company ||
-    now - LastTLMpacketRecv_Ms > (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval * 3 / 2000U))
+    now - LastTLMpacketRecv_Ms > spare + (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval * 3 / 2000U))
     SyncInterval = ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected;
 #endif
   bool skipSync = InBindingMode ||

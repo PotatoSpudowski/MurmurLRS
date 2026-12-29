@@ -218,8 +218,13 @@ void ICACHE_RAM_ATTR MurmurLink::sync()
 bool ICACHE_RAM_ATTR MurmurLink::useSlot(uint8_t slot, bool many)
 {
     MurmurLock lock;
-    const bool free = others_ || sharing_ ? slot & 1 : free_;
-    free_ = false;
+    // Only odd slots are ever free. In regions with few channels a SYNC comes before every telemetry slot, and the RX
+    // that has the telemetry still needs its share. The slot number is the same at both ends, a count could slip.
+    bool free = false;
+    if (slot & 1) {
+        free = free_ || others_ || sharing_;
+        free_ = false;
+    }
     if (free) wasFree_ = true;
     if (tx_) return !free;
     if (hush_) {

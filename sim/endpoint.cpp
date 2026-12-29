@@ -61,7 +61,7 @@ uint8_t fhss_index;               // FHSSgetCurrIndex()
 uint16_t fhss_seq_len;            // 256 with 4 or 8 channels
 uint64_t rng_state, rng_boot;
 bool last_ready;
-bool slot_is_free;                // a telemetry slot that this receiver leaves to another one
+bool slot_is_free;                // the telemetry slot is left to another receiver
 bool saving;                      // in config.Commit(): main loop blocked, radio idle
 uint32_t save_since;
 uint8_t saved_rate;               // config.GetRate() or GetRateInitialIdx(): in flash, so it survives a reboot
@@ -346,7 +346,8 @@ int send_rc(uint8_t *buf)
     WORD_ALIGNED_ATTR OTA_Packet_s pkt = {};
     uint32_t interval = state == connected ? cfg.sync_connected_ms : cfg.sync_disconnected_ms;
 #if defined(SIM_TX_SYNC_OVERDUE)
-    if (now_ms - last_tlm_ms > (uint32_t)tlm_denom * cfg.interval_us * SIM_TX_SYNC_OVERDUE) interval = cfg.sync_disconnected_ms;
+    const uint32_t spare = slot_is_free ? tlm_denom * cfg.interval_us / 1000U : 0;
+    if (now_ms - last_tlm_ms > spare + (uint32_t)tlm_denom * cfg.interval_us * SIM_TX_SYNC_OVERDUE) interval = cfg.sync_disconnected_ms;
 #endif
 #if defined(MURMUR_ENCRYPT)
     const bool company = MurmurCompany && MurmurCompany();
@@ -731,6 +732,9 @@ void api_slot(uint32_t t)
     nonce_advance();
     // TXdoneISR(): the slot after nonce N-1 is telemetry when N % denom == 0.
     tx_listening = tlm_denom != 1 && OtaNonce % tlm_denom == 0;
+#if defined(SIM_RX_ID)
+    if (tx_listening) slot_is_free = !MurmurUseTelemetrySlot(tlm_denom);
+#endif
 #else
     if (timer_running) nonce_advance(); // HWtimerCallbackTock()
     slot_is_free = false;
