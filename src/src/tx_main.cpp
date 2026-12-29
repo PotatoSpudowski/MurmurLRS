@@ -695,13 +695,20 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
   // missing telemetry packets. Don't wait that long, send SYNC often as soon as one is overdue. But
   // not during a telemetry boost: the next SYNC ends it, and at 1:2 a lost link is noticed soon.
   // The same goes for one that we don't hear, because another receiver has the telemetry.
-  if (syncTelemBoostState == stbIdle && (MurmurCompany() ||
+  const bool company = MurmurCompany();
+  if (syncTelemBoostState == stbIdle && (company ||
     now - LastTLMpacketRecv_Ms > (uint32_t)ExpressLRS_currTlmDenom * ExpressLRS_currAirRate_Modparams->interval * 3 / 2000U))
     SyncInterval = ExpressLRS_currAirRate_RFperfParams->SyncPktIntervalDisconnected;
 #endif
   bool skipSync = InBindingMode ||
     // TLM_RATIO_DISARMED keeps sending sync packets even when armed until the RX stops sending telemetry and the TLM=Off has taken effect
     (isTlmDisarmed && isArmed && (ExpressLRS_currTlmDenom == 1));
+#if defined(MURMUR_ENCRYPT)
+  // Wide mode sends each switch in two of 16 slots. With 4 or 8 channels at 25Hz, a SYNC every 16 slots would
+  // always take one of the two and telemetry the other one, and the RX gives out no sticks without that switch.
+  static uint8_t syncNonce; // slot of the last regular SYNC
+  skipSync = skipSync || (MurmurKeyIsShared() && (uint8_t)(OtaNonce - syncNonce) == 16);
+#endif
 
   uint8_t NonceFHSSresult = OtaNonce % ExpressLRS_currAirRate_Modparams->FHSShopInterval;
 
@@ -726,6 +733,14 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
     otaPkt.std.type = PACKET_TYPE_SYNC;
     GenerateSyncPacketData(OtaIsFullRes ? &otaPkt.full.sync.sync : &otaPkt.std.sync);
     syncSlot = (syncSlot + 1) % (ExpressLRS_currAirRate_Modparams->FHSShopInterval * 2);
+#if defined(MURMUR_ENCRYPT)
+    syncNonce = OtaNonce;
+    // In most regions the sync channel always comes at the same slot of the ratios 1:8 and 1:16. An RX that is one
+    // or two slots behind may have its telemetry slot at the time of the SYNC, and would miss four to six in a row.
+    // So take the next slot each time, not every other time.
+    if (company)
+      syncSlot = (NonceFHSSresult + 1) * 2 % (ExpressLRS_currAirRate_Modparams->FHSShopInterval * 2);
+#endif
   }
 #if defined(MURMUR_ENCRYPT)
   else if (MurmurPrepareSessionPacket(&otaPkt))

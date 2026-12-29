@@ -147,7 +147,9 @@ structural bounds, not measurements of device execution time.
   the TX keeps sending RC. An RX without good keys, e.g. after a reboot, sends idle
   envelopes, and the TX starts an exchange with that RX. It keeps its current key
   meanwhile and sends RC in every other slot, because idle envelopes carry no
-  authentication. An exchange beside a running session ends when the called RX is not
+  authentication. In Wide mode the slot decides which switch goes with the sticks. So a
+  frame doesn't take a slot whose switch had to give way to a frame the last time.
+  An exchange beside a running session ends when the called RX is not
   heard for two seconds, ten seconds after its last progress, or when the RX that has
   the telemetry was the one called and its telemetry is back.
 - Four idle envelopes in a row after the TX sent CONFIRM or GRANT mean the RX lost
@@ -250,7 +252,10 @@ one. After the thirty seconds the second line applies if there is another RX.
 An RX ignores whatever it hears in a slot that it leaves free, so the telemetry of one RX can't
 become a stick frame of another one. While the TX talks to one RX, the others also leave the next
 two slots free. For a minute after an exchange, and while there is more than one RX, SYNC goes out
-as often as without a link.
+as often as without a link. Each one takes the next slot of the hop, because an RX that is a slot
+behind may have its telemetry slot at the time of the last one. None comes 16 slots after the last
+one: in Wide mode it would take one of the two slots of a switch for good, and telemetry may have
+the other one.
 
 **RXs that the TX hears equally well** drown each other out when they ask at the same time. So one
 that has asked in vain for some time leaves out slots at random: whole blocks of eight during an

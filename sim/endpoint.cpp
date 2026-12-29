@@ -30,10 +30,11 @@ extern void MurmurTrackNonce();
 extern void MurmurResetCounter();
 extern void MurmurResyncCounter(uint32_t) __attribute__((weak)); // absent in older firmware
 extern bool MurmurSessionChanged() __attribute__((weak)); // absent in older firmware
-extern bool MurmurNeedsTelemetry() __attribute__((weak)); // these four are absent in older firmware
+extern bool MurmurNeedsTelemetry() __attribute__((weak)); // these five are absent in older firmware
 extern bool MurmurSeveralReceivers() __attribute__((weak));
 extern bool MurmurHasJustStarted() __attribute__((weak));
 extern bool MurmurCompany() __attribute__((weak));
+extern bool MurmurKeyIsShared() __attribute__((weak));
 extern void MurmurSyncNonce();
 extern bool MurmurNonceAligned() __attribute__((weak)); // absent in older firmware
 extern bool MurmurOutOfStep() __attribute__((weak)); // absent in older firmware
@@ -68,7 +69,7 @@ uint8_t saved_rate;               // config.GetRate() or GetRateInitialIdx(): in
 // TX
 uint32_t tx_channels[CRSF_NUM_CHANNELS];
 uint32_t sync_last_sent;          // SyncPacketLastSent
-uint8_t sync_slot;                // syncSlot in SendRCdataToRF()
+uint8_t sync_slot, sync_nonce;    // syncSlot and syncNonce in SendRCdataToRF()
 uint8_t sync_spam;                // syncSpamCounter
 uint32_t last_tlm_ms;             // LastTLMpacketRecv_Ms
 bool tx_listening;                // TelemetryRcvPhase == ttrpExpectingTelem
@@ -348,12 +349,16 @@ int send_rc(uint8_t *buf)
     if (now_ms - last_tlm_ms > (uint32_t)tlm_denom * cfg.interval_us * SIM_TX_SYNC_OVERDUE) interval = cfg.sync_disconnected_ms;
 #endif
 #if defined(MURMUR_ENCRYPT)
-    if (MurmurCompany && MurmurCompany()) interval = cfg.sync_disconnected_ms;
+    const bool company = MurmurCompany && MurmurCompany();
+    if (company) interval = cfg.sync_disconnected_ms;
+    const bool skip = MurmurKeyIsShared && MurmurKeyIsShared() && (uint8_t)(OtaNonce - sync_nonce) == 16;
+#else
+    const bool company = false, skip = false;
 #endif
     const uint8_t nonce_hop = OtaNonce % cfg.hop_interval;
     // syncSpamCounter, or syncSpamCounterAfterRateChange on the sync channel.
     const bool spam = (sync_spam || (sync_spam_after && on_sync_channel())) && (nonce_hop == 1 || nonce_hop == kSecondSpamSlot);
-    if (spam || (sync_slot / 2 <= nonce_hop && now_ms - sync_last_sent > interval && on_sync_channel())) {
+    if (spam || (!skip && sync_slot / 2 <= nonce_hop && now_ms - sync_last_sent > interval && on_sync_channel())) {
         // GenerateSyncPacketData(): while spamming, announce the configured rate.
         const uint8_t rate = sync_spam && rate_pending ? alt.rate_enum : cfg.rate_enum;
         if (sync_spam) --sync_spam;
@@ -375,7 +380,10 @@ int send_rc(uint8_t *buf)
         sync->newTlmRatio = ratio - TLM_RATIO_NO_TLM;
         sync->UID4 = UID[4];
         sync->UID5 = UID[5];
-        if (!spam) sync_slot = (sync_slot + 1) % (cfg.hop_interval * 2);
+        if (!spam) {
+            sync_slot = (company ? (nonce_hop + 1) * 2 : sync_slot + 1) % (cfg.hop_interval * 2);
+            sync_nonce = OtaNonce;
+        }
         ++st.sent_sync;
     }
 #if defined(MURMUR_ENCRYPT)

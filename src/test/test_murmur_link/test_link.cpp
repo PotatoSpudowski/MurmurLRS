@@ -604,6 +604,7 @@ struct Air {
         double weak = 0; // part of its packets that the TX doesn't hear
         unsigned gap = 0, longest = 0; // slots in a row without RC
         unsigned installs = 0, sent = 0, telemetry = 0; // slots that it has used, packets with its telemetry that came in
+        uint32_t came[8] = {}; unsigned oldest = 0; // the last packet with each switch, slots that one of them has waited for the next
     };
     static End *at; // whose link is polled
     static void install(const uint8_t *u, const uint8_t *d, uint32_t) {
@@ -614,6 +615,8 @@ struct Air {
     End e[4]; // 0: the TX
     uint32_t slot = 0, lastSync = 0;
     unsigned rc = 0, fragments = 0, envelopes = 0; // uplink slots
+    bool wide = false; // the switches take turns by the slot, as in Wide mode
+    static uint8_t carries(uint8_t nonce) { return ((nonce & 7) + (nonce >> 3 & 1)) % 8; }
     double loss = 0;
     double tie = 0; // part of the slots with two senders in which the TX hears neither of them
     uint32_t seed = 1;
@@ -640,7 +643,7 @@ struct Air {
             bool session = false;
             if (sync) { lastSync = slot; e[0].link->sync(); }
             else if (e[0].link) {
-                session = e[0].link->takeFrame(f);
+                session = e[0].link->takeFrame(f,wide ? 1 << carries(nonce) : 0);
                 data = !session && e[0].keyed && e[0].link->sendsData();
                 if (!session && !data) e[0].link->idleFrame(f);
                 ++((f[0] & 15) == 15 && !data ? envelopes : data ? rc : fragments);
@@ -652,9 +655,10 @@ struct Air {
                     if (sync) { x.inStep = true; x.link->sync(); }
                     else if (!x.inStep) ;
                     else if (!data) x.link->receive(f);
-                    else if (x.keyed && !memcmp(x.up,e[0].up,16)) { x.link->authenticated(); x.gap = 0; }
+                    else if (x.keyed && !memcmp(x.up,e[0].up,16)) { x.link->authenticated(); x.gap = 0; x.came[carries(nonce)] = slot; }
                 }
                 if (x.gap > x.longest) x.longest = x.gap;
+                for (uint32_t came : x.came) if (slot - came > x.oldest) x.oldest = slot - came;
             }
         } else {
             unsigned senders = 0;
@@ -679,7 +683,10 @@ struct Air {
         ++slot;
     }
     void wait(double seconds) { for (uint32_t end = slot + seconds * 200; slot != end; ) step(); }
-    void fresh() { for (End &x : e) x.gap = x.longest = x.sent = x.telemetry = 0; rc = fragments = envelopes = 0; }
+    void fresh() {
+        for (End &x : e) { x.gap = x.longest = x.sent = x.telemetry = x.oldest = 0; for (uint32_t &came : x.came) came = slot; }
+        rc = fragments = envelopes = 0;
+    }
     // Seconds until all RXs that are on have the sticks and keep them
     double until(double limit) {
         const uint32_t start = slot;
@@ -948,6 +955,20 @@ void test_call_without_an_answer_ends() {
     TEST_ASSERT_LESS_THAN(20,air.fragments);
     TEST_ASSERT_GREATER_THAN(3850,air.rc); // of 4000
 }
+// In Wide mode the slot decides which switch goes with the sticks. The TX calls an RX that is hard to hear for a long
+// time, in every other slot. That must not be the slots of the same switches again and again.
+void test_all_switches_get_through_during_a_call() {
+    unsigned oldest[2];
+    for (int wide=0; wide<2; ++wide) {
+        Air air; air.wide = wide; air.until(3); air.wait(5);
+        air.on(2); air.e[2].weak = .98; air.fresh(); air.wait(40);
+        TEST_ASSERT_GREATER_THAN(300,air.fragments);
+        TEST_ASSERT_LESS_THAN(3,air.e[1].longest); // the sticks have no longer gaps for it
+        oldest[wide] = air.e[1].oldest;
+    }
+    TEST_ASSERT_GREATER_THAN(150,oldest[0]);
+    TEST_ASSERT_LESS_THAN(50,oldest[1]); // slots, 0.25 s
+}
 // One TX (0) and two RXs. Frames go by hand from one to the other.
 struct Table {
     Random random[3];
@@ -1120,6 +1141,7 @@ int main() {
     RUN_TEST(test_new_key_only_for_the_only_receiver);
     RUN_TEST(test_free_slot_after_sync_and_envelope);
     RUN_TEST(test_call_without_an_answer_ends);
+    RUN_TEST(test_all_switches_get_through_during_a_call);
     RUN_TEST(test_receiver_that_is_not_called_makes_room);
     RUN_TEST(test_rests_are_short_when_slots_are_rare);
     RUN_TEST(test_answer_goes_on_while_the_tx_is_there);

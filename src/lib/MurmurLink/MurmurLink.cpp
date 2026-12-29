@@ -87,10 +87,18 @@ void ICACHE_RAM_ATTR MurmurLink::receive(const uint8_t frame[6])
     ++count_;
 }
 
-bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6])
+bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6], uint8_t part)
 {
     MurmurLock lock;
-    if (tell_) {
+    const bool taken = nextFrame(frame, taken_ & part);
+    taken_ = taken ? taken_ | part : taken_ & ~part;
+    return taken;
+}
+
+// again: the RC data that only this slot carries had to give way last time, too
+bool ICACHE_RAM_ATTR MurmurLink::nextFrame(uint8_t frame[6], bool again)
+{
+    if (tell_ && !again) {
         --tell_;
         if (freeIsDue()) free_ = true;
         memset(frame, 0, 6);
@@ -108,6 +116,9 @@ bool ICACHE_RAM_ATTR MurmurLink::takeFrame(uint8_t frame[6])
     if (tx_ && shared_) {
         const bool alone = !others_ && confirms();
         if (!(alone && pass_) && !(++sparse_ & (alone ? 3 : 1))) return false;
+        // The turns fit into the telemetry ratio, so without this one half of the switches would have to wait for
+        // as long as we send. Now they change places.
+        if (!alone && again) { --sparse_; return false; }
     }
     if (pass_) --pass_;
     // Rotate the first fragment on each pass. A periodic RF loss or slow main

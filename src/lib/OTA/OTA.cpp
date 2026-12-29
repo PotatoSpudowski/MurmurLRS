@@ -315,12 +315,16 @@ bool ICACHE_RAM_ATTR MurmurNonceAligned()
     return murmur_epoch_locked && murmur_candidate_nonce_offset == 0;
 }
 
+static inline uint8_t ICACHE_RAM_ATTR HybridWideNonceToSwitchIndex(uint8_t const nonce);
+
 bool ICACHE_RAM_ATTR MurmurPrepareSessionPacket(OTA_Packet_s *packet)
 {
     MurmurLock lock;
     if (!murmur_link) return false;
     uint8_t frame[6];
-    const bool have = murmur_link->takeFrame(frame);
+    // In Wide mode the slot decides which switch an RC packet carries
+    const bool wide = !OtaIsFullRes && OtaSwitchModeCurrent == smWideOr8ch;
+    const bool have = murmur_link->takeFrame(frame, wide ? 1 << HybridWideNonceToSwitchIndex(OtaNonce) : 0);
     if (!have && murmur_key_ready && murmur_link->sendsData()) return false;
     memset(packet, 0, sizeof(*packet));
     packet->std.type = PACKET_TYPE_SESSION;

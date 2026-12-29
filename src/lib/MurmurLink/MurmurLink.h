@@ -23,7 +23,8 @@ public:
     // count: TX only, of its latest packet
     Heard poll(uint32_t now, uint32_t count = 0);
     void ICACHE_RAM_ATTR receive(const uint8_t frame[6]);
-    bool ICACHE_RAM_ATTR takeFrame(uint8_t frame[6]);
+    // part: a bit for what only this slot and few others carry of the RC data (a switch), 0 if they are all the same
+    bool ICACHE_RAM_ATTR takeFrame(uint8_t frame[6], uint8_t part = 0);
     void ICACHE_RAM_ATTR authenticated();
     bool ICACHE_RAM_ATTR ready() const;
     bool ICACHE_RAM_ATTR hasAuthenticatedData() const;
@@ -54,6 +55,7 @@ private:
     uint8_t outgoing_[50] = {}, incoming_[8][6] = {}; // outgoing_ holds the packed message
     uint8_t id_ = 0, cursor_ = 0, fragments_ = 10, head_ = 0, count_ = 0, sparse_ = 0;
     uint8_t pass_ = 0; // fragments left of the first pass
+    uint8_t taken_ = 0; // parts of the RC data that had to give way to a frame last time
     uint8_t idleRun_ = 0; // idle envelopes since the last handshake fragment from the peer
     uint8_t strays_ = 0; // fragments of whole messages after our CONFIRM that this exchange can't use
     static constexpr uint8_t kLostIdleRun = 4, kLostStrays = 9; // more than fit between two REPLYs of the RX
@@ -118,6 +120,7 @@ private:
     // Envelope: 15, then from an RX its short ID, and from the TX the tag of the telemetry key that it reads, with
     // these flags above it
     static constexpr uint8_t kFromTx = 0x80, kSilent = 0x40;
+    bool ICACHE_RAM_ATTR nextFrame(uint8_t frame[6], bool again);
     bool asks() const { return !ready_ || asking_ || wrongKeys_; } // RX
     bool confirms() const { return output_ && (outgoing_[1] == 3 || outgoing_[1] == 5); } // TX: CONFIRM or GRANT
     void pollTx(uint32_t now);
