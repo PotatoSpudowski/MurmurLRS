@@ -384,7 +384,8 @@ the other one.
 that has asked in vain for some time leaves out slots at random: whole blocks of 16 during an
 exchange, so that the eleven fragments of a REPLY fit into one, and single slots at slower ratios.
 It is one in four if the RX has met another one. Else it is one in eight, and one in four only after
-sixteen times as long, because an RX that is alone and hard to hear loses time by it.
+sixteen times as long, because an RX that is alone and hard to hear loses time by it. No other RX
+answers a HELLO with its ID, so the first four rounds of that answer go out without rests.
 
 **Team race.** An RX that is not selected sends no telemetry. While it needs a key, it does.
 Otherwise it would never get the new key after a restart of the TX, and never see that it is selected.

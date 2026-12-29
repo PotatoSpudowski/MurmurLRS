@@ -44,6 +44,8 @@ void MurmurLink::publish(const uint8_t message[MurmurSession::MessageSize])
         if (got_) oldReply_ = got_ >> 12;
         got_ = peerGot_ = 0;
         skip_ = 0;
+        // The TX has heard us and calls no other RX, so none answers at the same time: no rests for this REPLY at first
+        if (!tx_ && message[1] == 2 && session_.called()) { vain_ = 0; rest_ = false; }
     }
     output_ = true;
 }

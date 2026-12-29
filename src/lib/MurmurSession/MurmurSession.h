@@ -37,6 +37,7 @@ public:
     uint8_t start(uint8_t out[MessageSize], uint16_t to = 0);
     static uint32_t sender(const uint8_t reply[MessageSize]); // the RX that a REPLY claims to be from
     uint16_t receiver() const { return receiver_; } // RX: own short ID, 0 for none
+    bool called() const { return called_; } // RX: the HELLO that it has answered last was for this RX alone
     void meet() { met_ = true; } // RX: a GRANT was for another one
     bool met() const { return met_; } // RX: there is another one
     uint8_t receive(const uint8_t *message, size_t length, uint8_t out[MessageSize]);
@@ -122,7 +123,7 @@ private:
     uint8_t grant_[GrantSize];
     uint32_t count_ = 0;
     uint8_t flags_ = 0;
-    bool renew_ = true, met_ = false;
+    bool renew_ = true, met_ = false, called_ = false;
     Type confirm_ = Confirm; // or Grant, for this exchange
 
     bool fresh(uint8_t out[16]);

@@ -1411,7 +1411,7 @@ void test_all_switches_get_through_during_a_call() {
         Air air; air.wide = wide; air.until(3); air.wait(5);
         air.on(2); air.e[2].weak = .98; air.fresh(); air.wait(40);
         TEST_ASSERT_GREATER_THAN(300,air.fragments);
-        TEST_ASSERT_LESS_THAN(3,air.e[1].longest); // the sticks have no longer gaps for it
+        TEST_ASSERT_LESS_THAN(4,air.e[1].longest); // the last fragment, a SYNC and an envelope
         oldest[wide] = air.e[1].oldest;
     }
     TEST_ASSERT_GREATER_THAN(150,oldest[0]);
@@ -1423,9 +1423,10 @@ struct Table {
     std::unique_ptr<MurmurLink> link[3];
     uint32_t time = 0;
     explicit Table(uint32_t seed = 0) : random{Random(seed + 1),Random(seed + 20),Random(seed + 300)} {
-        for (int k=0; k<3; ++k) link[k].reset(new MurmurLink(!k,master,randomBytes,&random[k],[](const uint8_t *, const uint8_t *, uint32_t) {},[] {},k * 0x1001));
+        for (int k=0; k<3; ++k) boot(k);
         poll();
     }
+    void boot(int k) { link[k].reset(new MurmurLink(!k,master,randomBytes,&random[k],[](const uint8_t *, const uint8_t *, uint32_t) {},[] {},k * 0x1001)); }
     void poll(uint32_t ms = 0) { time += ms; for (auto &x : link) x->poll(time); }
     bool sends(int k) { uint8_t f[6]; return link[k]->takeFrame(f); }
     void pass(int from, int to, unsigned frames = 20) {
@@ -1499,6 +1500,22 @@ void test_rests_differ_from_reply_to_reply() {
         same += rests[0] == rests[1];
     }
     TEST_ASSERT_LESS_THAN(4,same); // two without any rest are chance
+}
+// An RX that has asked in vain for a long time leaves out blocks of its answer as well: the TX may hear another one just
+// as well. But that one doesn't answer a call by ID, and then the first four rounds of the answer go out in a row.
+void test_no_rests_after_a_call_by_id() {
+    unsigned rests[2] = {};
+    for (int byId = 0; byId < 2; ++byId) for (unsigned n = 0; n < 40; ++n) {
+        Table t(n * 1000);
+        if (byId) { for (int k=0; k<4; ++k) t.pass(k & 1,!(k & 1)); t.boot(1); }
+        for (unsigned slot = 0; slot < 1000; ++slot) t.link[1]->useSlot(slot);
+        if (byId) { uint8_t f[6]; t.link[1]->idleFrame(f); t.link[0]->receive(f); t.poll(); t.poll(); }
+        t.pass(0,1);
+        for (unsigned slot = 0; slot < 44; ++slot)
+            if (t.link[1]->useSlot(slot)) TEST_ASSERT_TRUE(t.sends(1)); else ++rests[byId];
+    }
+    TEST_ASSERT_UINT_WITHIN(200,40 * 44 / 4,rests[0]);
+    TEST_ASSERT_EQUAL(0,rests[1]);
 }
 // An RX answers for 5 s, and longer if it hears that the TX is still at it.
 void test_answer_goes_on_while_the_tx_is_there() {
@@ -1629,6 +1646,7 @@ int main() {
     RUN_TEST(test_receiver_that_is_not_called_makes_room);
     RUN_TEST(test_rests_are_short_when_slots_are_rare);
     RUN_TEST(test_rests_differ_from_reply_to_reply);
+    RUN_TEST(test_no_rests_after_a_call_by_id);
     RUN_TEST(test_answer_goes_on_while_the_tx_is_there);
     RUN_TEST(test_envelope_before_ready_means_nothing);
     RUN_TEST(test_good_packet_ends_the_asking);

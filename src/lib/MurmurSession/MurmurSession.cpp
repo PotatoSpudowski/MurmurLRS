@@ -455,6 +455,7 @@ uint8_t MurmurSession::receive(const uint8_t *in, size_t length, uint8_t out[Mes
         // A confirmed exchange is completing (its shared secret is being computed):
         // it keeps its place. The TX that confirmed it sends no HELLO meanwhile.
         if (finish_) return Ignored;
+        called_ = to;
         if (phase_ == ReplySent && equal(transcript, pending_, 32)) {
             speculate(pending_);
             message(Reply, pending_, out);
